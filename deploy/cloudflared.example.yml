@@ -1,0 +1,9 @@
+# Copy to ~/.cloudflared/config.yml after creating the named tunnel.
+tunnel: REPLACE_WITH_TUNNEL_UUID
+credentials-file: /home/oem/.cloudflared/REPLACE_WITH_TUNNEL_UUID.json
+ingress:
+  - hostname: peeki.tech
+    service: http://127.0.0.1:8000
+  - hostname: www.peeki.tech
+    service: http://127.0.0.1:8000
+  - service: http_status:404
