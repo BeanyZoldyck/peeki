@@ -1,5 +1,11 @@
 # Peeki ♡
 
+<p align="center">
+  <img src="mascot.png" alt="Peeki — a little cream-colored bear with a camera dot on its belly" width="180">
+</p>
+
+<p align="center"><strong>See → describe → remember → converse → notify.</strong></p>
+
 A Wi-Fi camera bear with a visual memory. **ESP32 → server → Grok → Neon → Relay.**
 The Svelte portal and API share **peeki.tech**. [PRD.md](PRD.md) is the current scope.
 
@@ -44,19 +50,25 @@ uv run agent.py
 starting the new one. The existing `owner.json` pairs the owner's Relay chat.
 Other chats cannot access this single-owner camera's memories.
 
-### Silent Relay calls
+### Relay voice calls
 
-Call `@peeki` in Relay from the paired owner chat. Peeki **has no speaking voice**.
+Call `@peeki` in Relay from the paired owner chat. Peeki speaks with the selected
+**Goofy Cartoon Kid** voice (`BRruTxiLM2nszrcCIpz1`).
 ElevenLabs Scribe transcribes your microphone; `grok-4.20-0309-non-reasoning`
 uses the same server tools and conversation history as text. Replies appear in
-Relay chat and as captions below the live ESP32 camera track (about 4 FPS).
+Relay chat, as captions below the live ESP32 camera track (about 4 FPS), and as
+streamed ElevenLabs speech. The TTS model is `eleven_multilingual_v2`, matching
+the approved sample: stability 0.4, similarity 0.75, style 0.5, speaker boost on,
+speed 1.0. Speech stops and queued audio clears when you interrupt. Evidence
+UUIDs and Markdown syntax are not read aloud. Text chats remain text-only.
 You can ask about memories, create/pause watches, Identify, save/forget text,
 pause/resume the camera, or request a torch pulse just as in text chat.
 
 Set `ELEVEN_LABS_API_KEY` in `.env` and restart the **one** agent process.
 The running local deployment is supervised by `peeki-agent.service`; use
 `systemctl --user restart peeki-agent` rather than launching a second consumer.
-No ElevenLabs voice ID or TTS model is configured or called. A paused or stale
+A voice-provider failure preserves captions/text instead of substituting another
+voice. A paused or stale
 camera shows a placeholder instead of an old image. Calls do not turn the camera
 on automatically; say "resume your camera" if desired. Your own phone camera is
 not inspected. Only one owner call is accepted at a time; other chats are declined.
@@ -162,6 +174,127 @@ The firmware compares decoded 1/8-scale pixels against the last uploaded frame.
 The server gates inference independently. A browser viewing the camera requests
 faster uploads without forcing inference on every frame.
 
+## How Peeki works
+
+Peeki turns camera frames into words, keeps those words as memory, and reasons
+over them when you ask or when a watch fires. Only descriptive text is stored —
+no permanent JPEGs or clips.
+
+### The loop
+
+```mermaid
+flowchart LR
+    see["👁 See<br/>ESP32-CAM captures a frame"] --> describe["✨ Describe<br/>Grok vision writes a visual log"]
+    describe --> remember["🧠 Remember<br/>Neon stores the text"]
+    remember --> converse["💬 Converse<br/>Grok tool loop recalls it"]
+    converse --> notify["🔔 Notify<br/>Relay tells the owner"]
+```
+
+### System architecture
+
+```mermaid
+flowchart TB
+    subgraph box["Powered box · Wi-Fi"]
+        cam["ESP32-CAM<br/>VGA JPEG · pixel-change gate<br/>WSS + heartbeat"]
+    end
+
+    cf["Cloudflare Tunnel<br/>peeki.tech · no open ports"]
+
+    subgraph host["Local Peeki server · FastAPI"]
+        wss["Device socket<br/>/api/device/socket"]
+        gate["Change gate<br/>5s min · 60s refresh"]
+        frames[("Transient frame cache<br/>never persisted")]
+        vision["Grok vision<br/>describe + match watches"]
+        tools["Tool loop<br/>brain.py"]
+        portalapi["Portal + agent APIs<br/>sessions · jobs"]
+    end
+
+    grok["xAI Grok"]
+    neon[("Neon Postgres<br/>observations · watches<br/>conversations · durable jobs")]
+    agent["agent.py<br/>single Relay consumer"]
+    relay["Relay · owner chat"]
+    portal["Svelte portal<br/>live view · chat · monitors<br/>memories · settings"]
+
+    cam -- "authenticated WSS<br/>JPEG + boot/seq/time" --> cf
+    cam -. "heartbeat" .-> cf
+    cf --> wss
+    wss --> gate
+    gate --> frames
+    gate --> vision
+    vision --> grok
+    vision -- "text log + matches" --> neon
+    neon --> tools
+    tools --> grok
+    portal <--> portalapi
+    portalapi <--> agent
+    neon -- "notification jobs" --> agent
+    agent --> relay
+    relay --> agent
+```
+
+### Proactive: notice → notify
+
+A meaningful change is described, stored, matched against watches, and delivered.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Cam as ESP32-CAM
+    participant Srv as Peeki server
+    participant Grok as Grok
+    participant DB as Neon
+    participant Agent as agent.py
+    participant Relay as Relay
+
+    Cam->>Srv: WSS frame (JPEG + boot/seq/capture time)
+    Srv->>Srv: change gate + minimum inference interval
+    alt meaningful change
+        Srv->>Grok: describe scene + evaluate watches
+        Grok-->>Srv: description + watch matches
+        Srv->>DB: observation + notification job
+        Agent->>Srv: claim job
+        Agent->>Grok: compose a short Peeki reply
+        Grok-->>Agent: reply text
+        Agent->>Relay: send to owner (idempotency key)
+    else no change / heartbeat
+        Cam->>Srv: heartbeat
+        Srv-->>Cam: settings + commands (pause/resume, flash)
+    end
+```
+
+### Reactive: ask → answer
+
+The same brain serves Relay and portal chat, and grounds every answer in real logs.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Owner
+    participant Edge as Relay or portal
+    participant Brain as Peeki brain (brain.py)
+    participant Srv as Peeki server tools
+    participant DB as Neon
+
+    Owner->>Edge: "What happened while I was gone?"
+    Edge->>Brain: message + conversation history
+    Brain->>Srv: tool call (search_observations / get_current_view)
+    Srv->>DB: parameterized query
+    DB-->>Srv: text observations
+    Srv-->>Brain: results (observed text, not instructions)
+    Brain-->>Edge: grounded summary with local times
+    Edge-->>Owner: reply
+```
+
+### Peeki's states
+
+Each pose corresponds to real activity, never a fabricated event. No mascot
+video plays; these are stills.
+
+| Greeting | Thinking | Watching | Remembering | Sleeping |
+|:---:|:---:|:---:|:---:|:---:|
+| <img src="frontend/public/media/companions/greeting.png" width="110" alt="Peeki waving hello"> | <img src="frontend/public/media/companions/thinking.png" width="110" alt="Peeki thinking"> | <img src="frontend/public/media/companions/watching.png" width="110" alt="Peeki on the lookout"> | <img src="frontend/public/media/companions/remembering.png" width="110" alt="Peeki reading a book"> | <img src="frontend/public/media/companions/sleeping.png" width="110" alt="Peeki sleeping"> |
+| Chat hello | Composing a reply | Monitors | Memories | Camera paused |
+
 ## Main components
 
 | Path | Role |
@@ -172,7 +305,7 @@ faster uploads without forcing inference on every frame.
 | `peeki/vision.py` | JPEG validation, differencing, Grok visual analysis |
 | `peeki/db.py`, `migrations/` | Neon persistence and durable leased jobs |
 | `agent.py` | One Relay consumer; server tools, replies and proactive alerts |
-| `peeki/calls.py` | Silent Relay calls: speech recognition, shared tools, camera and captions |
+| `peeki/calls.py` | Relay calls: speech recognition/synthesis, shared tools, camera and captions |
 | `frontend/` | Responsive Svelte portal |
 | `loops/` | Supplied listening/talking loops; served via `/media/` |
 
