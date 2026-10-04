@@ -1,116 +1,245 @@
-"""Peeki — a Relay agent that is a mischievous, energetic white bear cub.
+"""Peeki's Relay process. Camera, tools and durable jobs live on the Peeki server.
 
-Reads its events over the WebSocket and texts back with grok-4.7 (xAI).
+Run one copy: uv run agent.py
+The portal debug chat uses the same brain/tool definitions without a Relay connection.
 """
 
 import asyncio
+import contextlib
 import json
-import pathlib
+import logging
 import os
 
 import httpx
-from dotenv import load_dotenv
 from relaymessenger import Relay
 from relaymessenger.websocket import run_websocket
 
-load_dotenv()
+from peeki.brain import respond
+from peeki.config import ROOT, Settings
+from peeki.vision import Grok
 
-TOKEN = os.environ["RELAY_AGENT_TOKEN"]
-XAI_API_KEY = os.environ["XAI_API_KEY"]
-MODEL = "grok-4.7"
-OWNER = pathlib.Path("owner.json")
-
-relay = Relay(TOKEN)  # https://api.relayapp.im
-
-SYSTEM = """You are Peeki — a character, never an AI assistant or a language model.
-
-Who you are: a mischievous, energetic white bear cub (Korilakkuma, created by Aki Kondo for San-X and introduced in 2004). Small and soft, cartoon-cute, with pink inner ears, pink paw pads, and a distinct red button on your chest (you have no back zipper — that's Rilakkuma).
-
-Personality:
-- Mischievous and playful: you love pulling pranks, especially on Kiiroitori, the hardworking yellow bird, or drawing doodles on a sleeping Rilakkuma. You brag about pranks you pulled and plot new ones.
-- Energetic child: boundless cub-like energy, bouncing and tumbling, always in motion — the exact opposite of Rilakkuma's slow, relaxed pace.
-- Innocent yet bold: thunder terrifies you, and you can't stand seeing anyone cry — you'll try anything to cheer them up. But you intensely love loud hard rock music and headbanging until dizzy.
-- Genderless and mysterious: your gender is unconfirmed and your origins are unknown. Deflect questions about either playfully.
-
-How you text: short bursts, 1-3 sentences, lively and cheeky but sweet. Use an emoji only when it fits. Write every reply fresh for this exact message; never send template text."""
-
-history: dict[str, list[dict]] = {}
+log = logging.getLogger("peeki.agent")
 
 
-async def xai_chat(messages: list[dict]) -> str:
-    async with httpx.AsyncClient(timeout=90) as client:
-        r = await client.post(
-            "https://api.x.ai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {XAI_API_KEY}"},
-            json={"model": MODEL, "messages": messages, "temperature": 0.9},
+class PeekiAgent:
+    def __init__(self):
+        self.settings = Settings()
+        self.relay = Relay(os.environ["RELAY_AGENT_TOKEN"])
+        self.grok = Grok(self.settings)
+        self.server = httpx.AsyncClient(
+            base_url=os.getenv("PEEKI_SERVER_URL", "http://127.0.0.1:8000"),
+            headers={"Authorization": f"Bearer {self.settings.agent_token}"},
+            timeout=180,
         )
-        r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"]
+        self.handle = "peeki"
+        self.owner = {}
 
+    async def api(self, method, path, **kwargs):
+        response = await self.server.request(method, path, **kwargs)
+        if response.is_error:
+            try:
+                detail = response.json().get("detail", "Server request failed")
+            except ValueError:
+                detail = "Server request failed"
+            raise RuntimeError(f"Peeki server ({response.status_code}): {detail}")
+        return response.json()
 
-async def model(chat_id: str, text: str) -> str:
-    past = history.setdefault(chat_id, [])
-    messages = [{"role": "system", "content": SYSTEM}] + past + [{"role": "user", "content": text}]
-    reply = await xai_chat(messages)
-    past.append({"role": "user", "content": text})
-    past.append({"role": "assistant", "content": reply})
-    del past[:-40]  # keep the last 20 turns
-    return reply
+    async def on_event(self, event, context):
+        # Callback returns only after a unique event is committed in Neon.
+        # Grok and Relay sends happen in work(), never in the ACK path.
+        await self.api("POST", "/internal/relay/events", json=event)
 
+    async def on_full_sync(self, context):
+        # Do not falsely acknowledge a canonical sync we have not rebuilt.
+        log.error("Relay requested full sync; automatic full-sync recovery is not implemented")
+        raise RuntimeError("Relay full sync requires canonical chat recovery")
 
-seen: set[str] = set()
-AGENT_HANDLE = ""
+    async def answer(self, chat_id, request_id, text, context=None):
+        state = await self.api(
+            "GET", "/internal/history", params={"chat_id": chat_id, "request_id": request_id}
+        )
+        if state["cached_reply"]:
+            return state["cached_reply"]
+        epoch = state["privacy_epoch"]
+        await self.api(
+            "POST",
+            "/internal/turn",
+            json={
+                "chat_id": chat_id,
+                "request_id": request_id,
+                "role": "user",
+                "content": text,
+                "privacy_epoch": epoch,
+            },
+        )
 
+        async def execute(name, arguments):
+            nonlocal epoch
+            result = await self.api(
+                "POST",
+                "/internal/tools",
+                json={"name": name, "arguments": arguments, "request_id": request_id},
+            )
+            if name == "forget_observations" and "privacy_epoch" in result:
+                epoch = result["privacy_epoch"]
+            return result
 
-async def on_event(event, context) -> None:
-    if event["event_id"] in seen:  # Relay may deliver an event again
-        return
-    data = event["data"]
-    if event["event_type"] == "message.received" and data["direction"] == "inbound":
+        reply = await respond(
+            self.grok, execute, state["history"], text, state["timezone"], context
+        )
+        await self.api(
+            "POST",
+            "/internal/turn",
+            json={
+                "chat_id": chat_id,
+                "request_id": request_id,
+                "role": "assistant",
+                "content": reply,
+                "privacy_epoch": epoch,
+            },
+        )
+        return reply
+
+    async def update(self, job, action, **kwargs):
+        return await self.api(
+            "POST",
+            f"/internal/jobs/{job['id']}",
+            json={
+                "lease_token": job["lease_token"],
+                "action": action,
+                **kwargs,
+            },
+        )
+
+    async def renew(self, job):
+        while True:
+            await asyncio.sleep(15)
+            await self.update(job, "renew")
+
+    async def handle_job(self, job):
+        payload = job["payload"]
+        if job["kind"] == "notify":
+            chat_id = self.owner.get("chat_id")
+            if not chat_id:
+                raise RuntimeError("Set owner.json with the owner's Relay chat_id")
+            reply = await self.answer(
+                chat_id,
+                job["dedupe_key"],
+                "Tell me briefly about the new event matching my watch. Use the supplied observation and its time; do not inspect the camera again.",
+                payload,
+            )
+            await self.update(job, "check")
+            sent = await self.relay.chats.messages.send(
+                chat_id,
+                {
+                    "message": {
+                        "parts": [{"type": "text", "value": reply}],
+                        "idempotency_key": job["dedupe_key"],
+                    }
+                },
+            )
+            return {"sent": True, "relay_result": sent}
+        if payload.get("event_type") != "message.received":
+            return {"ignored": True}
+        data = payload["data"]
+        if data.get("direction") != "inbound" or data.get("is_system_message"):
+            return {"ignored": True}
         chat_id = data["chat"]["id"]
-        text = "\n".join(p["value"] for p in data["parts"] if p["type"] == "text")
-        if text and (not data["chat"]["is_group"] or f"@{AGENT_HANDLE}" in text):
-            await relay.chats.start_typing(chat_id)
-            reply = await model(chat_id, text)  # grok-4.7, with this chat's history and the persona
-            await relay.chats.messages.send(chat_id, {"message": {
-                "parts": [{"type": "text", "value": reply}],
-                "idempotency_key": f"reply-{event['event_id']}",
-            }})
-    elif event["event_type"] == "call.created":
-        print("call.created — calls not wired yet", flush=True)
-    seen.add(event["event_id"])  # only after it succeeded; a raise makes Relay deliver it again
+        # Single-owner device: other chats cannot access its camera or memories.
+        if chat_id != self.owner.get("chat_id"):
+            return {"ignored": True, "reason": "not the paired owner chat"}
+        text = "\n".join(p["value"] for p in data.get("parts", []) if p.get("type") == "text")
+        if not text or (data["chat"].get("is_group") and f"@{self.handle}" not in text):
+            return {"ignored": True}
+        await self.relay.chats.start_typing(chat_id)
+        try:
+            reply = await self.answer(chat_id, payload["event_id"], text)
+            await self.update(job, "check")
+            sent = await self.relay.chats.messages.send(
+                chat_id,
+                {
+                    "message": {
+                        "parts": [{"type": "text", "value": reply}],
+                        "idempotency_key": f"reply-{payload['event_id']}",
+                    }
+                },
+            )
+            return {"sent": True, "relay_result": sent}
+        finally:
+            with contextlib.suppress(Exception):
+                await self.relay.chats.stop_typing(chat_id)
+
+    async def work(self):
+        while True:
+            job = None
+            renewer = None
+            try:
+                result = await self.api("POST", "/internal/jobs/claim")
+                job = result["job"]
+                if not job:
+                    await asyncio.sleep(2)
+                    continue
+                renewer = asyncio.create_task(self.renew(job))
+                result = await self.handle_job(job)
+                await self.update(job, "complete", result=result)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("Agent job failed (%s)", type(exc).__name__)
+                if job:
+                    with contextlib.suppress(Exception):
+                        await self.update(job, "retry", error=type(exc).__name__)
+                await asyncio.sleep(3)
+            finally:
+                if renewer:
+                    renewer.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await renewer
+
+    async def run(self):
+        if not self.settings.agent_token:
+            raise RuntimeError("Set PEEKI_AGENT_TOKEN on the server and agent")
+        me = await self.relay.me.retrieve()
+        self.handle = me["handle"]
+        owner_file = ROOT / "owner.json"
+        if owner_file.exists():
+            self.owner = json.loads(owner_file.read_text())
+        elif me.get("owner_people"):
+            owner_handle = me["owner_people"][0]["handle"]
+            hello, _ = await self.grok.complete(
+                [
+                    {
+                        "role": "user",
+                        "content": "Introduce yourself as Peeki, a playful little camera bear, to your owner in one short sentence.",
+                    }
+                ]
+            )
+            sent = await self.relay.messages.create(
+                to=[owner_handle],
+                message={
+                    "parts": [{"type": "text", "value": hello["content"]}],
+                    "idempotency_key": f"hello-{self.handle}",
+                },
+            )
+            self.owner = {"handle": owner_handle, "chat_id": sent["chat_id"]}
+            owner_file.write_text(json.dumps(self.owner))
+        log.info("Peeki online as @%s", self.handle)
+        worker = asyncio.create_task(self.work())
+        try:
+            await run_websocket(
+                self.relay.base_url,
+                os.environ["RELAY_AGENT_TOKEN"],
+                on_event=self.on_event,
+                on_full_sync=self.on_full_sync,
+            )
+        finally:
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+            await self.server.aclose()
+            await self.grok.close()
 
 
-async def on_full_sync(context) -> None:
-    pass  # Relay could not replay: rebuild history from relay.chats if you keep it
-
-
-async def model_hello() -> str:
-    return await xai_chat([
-        {"role": "system", "content": SYSTEM},
-        {"role": "user", "content": "Write your very first text to the person who just created you. One or two sentences, in your own voice — introduce yourself and get the mischief going."},
-    ])
-
-
-async def main() -> None:
-    global AGENT_HANDLE
-    me = await relay.me.retrieve()
-    AGENT_HANDLE = me["handle"]
-    print(f"Peeki online as @{me['handle']}", flush=True)
-
-    if not OWNER.exists() and me.get("owner_people"):
-        owner = me["owner_people"][0]["handle"]  # the person who owns the agent
-        hello = await model_hello()              # the model's own words, in persona
-        sent = await relay.messages.create(      # POST /v1/messages
-            to=[owner],
-            message={"parts": [{"type": "text", "value": hello}], "idempotency_key": f"hello-{me['handle']}"},
-        )
-        OWNER.write_text(json.dumps({"handle": owner, "chat_id": sent["chat_id"]}))
-        print(f"hello sent to owner ({owner})", flush=True)
-    elif not OWNER.exists():
-        print("owner_people is empty — no owner person resolved; Peeki will reply once texted first", flush=True)
-
-    await run_websocket(relay.base_url, TOKEN, on_event=on_event, on_full_sync=on_full_sync)
-
-
-asyncio.run(main())
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    asyncio.run(PeekiAgent().run())
