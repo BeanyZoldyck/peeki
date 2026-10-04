@@ -455,6 +455,7 @@ class Runtime:
                 "UPDATE devices SET memory_epoch=memory_epoch+1 WHERE id=$1 RETURNING memory_epoch",
                 self.settings.device_id,
             )
+            camera_epoch = self.privacy_epoch
             async with self.camera_lock:
                 await pool.execute(
                     "UPDATE devices SET camera_enabled=$2 WHERE id=$1",
@@ -468,7 +469,7 @@ class Runtime:
                         "UPDATE jobs SET status='cancelled' WHERE kind='notify' AND status IN ('pending','running')"
                     )
             self.revision += 1
-            return self.status()
+            return {**self.status(), "privacy_epoch": camera_epoch}
         if name == "forget_observations":
             start, end = timestamp(args["start"]), timestamp(args["end"])
             if not start or not end or start >= end:
@@ -544,7 +545,7 @@ class Runtime:
             async def execute(name, args):
                 nonlocal epoch
                 result = await self.execute(name, args, request_id)
-                if name == "forget_observations":
+                if name in ("forget_observations", "set_camera"):
                     epoch = result["privacy_epoch"]
                 return result
 

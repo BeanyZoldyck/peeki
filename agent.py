@@ -139,7 +139,7 @@ class PeekiAgent:
                 "/internal/tools",
                 json={"name": name, "arguments": arguments, "request_id": request_id},
             )
-            if name == "forget_observations" and "privacy_epoch" in result:
+            if name in ("forget_observations", "set_camera") and "privacy_epoch" in result:
                 epoch = result["privacy_epoch"]
             return result
 

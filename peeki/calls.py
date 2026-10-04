@@ -153,6 +153,7 @@ class PeekiCall:
         while True:
             request_id, text = await self.turns.get()
             revision = self.speech_revision
+            speech_enqueued = False
             # Retries reuse the stored reply and tool request IDs. Never reflash
             # or recreate a watch just because a Relay send was uncertain.
             for attempt in range(3):
@@ -171,6 +172,9 @@ class PeekiCall:
                     if self.done.is_set():
                         return
                     self.caption = reply
+                    if not speech_enqueued and revision == self.speech_revision:
+                        self.speech_queue.put_nowait((reply, revision))
+                        speech_enqueued = True
                     await self.agent.relay.chats.messages.send(
                         self.chat_id,
                         {
@@ -180,15 +184,52 @@ class PeekiCall:
                             },
                         },
                     )
-                    if revision == self.speech_revision and not self.done.is_set():
-                        self.speech_queue.put_nowait((reply, revision))
                     break
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except Exception as exc:
                     if attempt == 2:
-                        raise
+                        log.warning(
+                            "Call turn failed (%s); keeping the call open", type(exc).__name__
+                        )
+                        await self.report_turn_failure(request_id)
+                        break
                     await asyncio.sleep(1 + attempt)
+
+    async def report_turn_failure(self, request_id):
+        # Fresh context only: don't repeat facts that a concurrent privacy
+        # change may have erased, and don't pretend an executed tool was undone.
+        try:
+            message, _ = await self.agent.call_grok.complete(
+                [
+                    {
+                        "role": "system",
+                        "content": "You are Peeki, a warm camera bear on a voice call. A request failed while finishing its reply. In one short sentence explain that you couldn't finish the reply and ask the owner to retry. Some actions may have completed: do not assert that nothing happened. Do not claim any specific camera state or observation.",
+                    },
+                    {
+                        "role": "user",
+                        "content": "Explain this failed turn briefly. The call remains connected.",
+                    },
+                ]
+            )
+            reply = message.get("content")
+            if not reply or self.done.is_set():
+                return
+            self.caption = reply
+            self.speech_queue.put_nowait((reply, self.speech_revision))
+            await self.agent.relay.chats.messages.send(
+                self.chat_id,
+                {
+                    "message": {
+                        "parts": [{"type": "text", "value": reply}],
+                        "idempotency_key": f"error-{request_id}",
+                    },
+                },
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Call error reply unavailable (%s); still listening", type(exc).__name__)
 
     async def speak(self, text, revision):
         import numpy as np
@@ -198,6 +239,8 @@ class PeekiCall:
         if not text:
             return
         settings = self.agent.settings
+        samples_sent = 0
+        log.info("Call speech synthesis started: %s", self.call_id)
         async with self.tts_client.stream(
             "POST",
             f"https://api.elevenlabs.io/v1/text-to-speech/{settings.call_voice_id}/stream",
@@ -222,7 +265,9 @@ class PeekiCall:
                 await self.transport.write_audio(
                     RelayAudioFrame(np.frombuffer(chunk, dtype="<i2").copy(), 24000, 1)
                 )
+                samples_sent += len(chunk) // 2
         await self.transport.wait_for_playout()
+        log.info("Call speech playout finished: %s (%d PCM samples)", self.call_id, samples_sent)
 
     async def speak_replies(self):
         while True:
