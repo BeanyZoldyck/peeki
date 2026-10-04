@@ -1,0 +1,93 @@
+{
+  "cap_usd": 3.0,
+  "reserved_usd": 2.9,
+  "submissions": {
+    "sleeping:image": {
+      "reserved_usd": 0.1,
+      "status": "done"
+    },
+    "remembering:image": {
+      "reserved_usd": 0.1,
+      "status": "done"
+    },
+    "watching:image": {
+      "reserved_usd": 0.1,
+      "status": "done"
+    },
+    "greeting:image": {
+      "reserved_usd": 0.1,
+      "status": "done"
+    },
+    "thinking:image": {
+      "reserved_usd": 0.1,
+      "status": "done"
+    },
+    "sleeping:video": {
+      "reserved_usd": 0.2,
+      "status": "done",
+      "request_id": "e3b0ff36-5db1-960c-ba0f-2dd1127c16d2"
+    },
+    "remembering:video": {
+      "reserved_usd": 0.2,
+      "status": "done",
+      "request_id": "0537fba0-1d4b-9f74-abe5-bb09775002a1"
+    },
+    "watching:video": {
+      "reserved_usd": 0.2,
+      "status": "done",
+      "request_id": "74f6b820-e737-9b00-ae68-65b160632984"
+    },
+    "greeting:video": {
+      "reserved_usd": 0.2,
+      "status": "done",
+      "request_id": "cbce3e94-0f4e-9239-b903-c1807a6f1f40"
+    },
+    "thinking:video": {
+      "reserved_usd": 0.2,
+      "status": "done",
+      "request_id": "07432090-f3ab-9c71-bde8-389ed45d2b81"
+    },
+    "sleeping-verified-attempt:video": {
+      "reserved_usd": 0.4,
+      "status": "done",
+      "request_id": "1950a1f6-6f76-9718-aa7e-fcc2358dd555"
+    },
+    "remembering-verified-attempt:video": {
+      "reserved_usd": 0.4,
+      "status": "done",
+      "request_id": "c989bbaf-a32d-9859-9260-124a5ba4c3c4"
+    },
+    "sleeping-final-still:image": {
+      "reserved_usd": 0.12,
+      "status": "done",
+      "model": "grok-imagine-image-2.0",
+      "review": "manually inspected before publication"
+    },
+    "remembering-final-still:image": {
+      "reserved_usd": 0.12,
+      "status": "done",
+      "model": "grok-imagine-image-2.0",
+      "review": "manually inspected before publication"
+    },
+    "watching-final-still:image": {
+      "reserved_usd": 0.12,
+      "status": "done",
+      "model": "grok-imagine-image-2.0",
+      "review": "manually inspected before publication"
+    },
+    "greeting-final-still:image": {
+      "reserved_usd": 0.12,
+      "status": "done",
+      "model": "grok-imagine-image-2.0",
+      "review": "manually inspected before publication"
+    },
+    "thinking-final-still:image": {
+      "reserved_usd": 0.12,
+      "status": "done",
+      "model": "grok-imagine-image-2.0",
+      "review": "manually inspected before publication"
+    }
+  },
+  "pricing_source": "https://docs.x.ai/developers/models",
+  "published_video_usd_per_second": 0.02
+}

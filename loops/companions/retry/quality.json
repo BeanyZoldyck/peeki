@@ -1,0 +1,28 @@
+{
+  "sleeping": {
+    "frames": 73,
+    "dimensions": [
+      480,
+      480
+    ],
+    "width_drift": 0.0,
+    "height_drift": 0.0,
+    "geometry_pass": true,
+    "visual_review": "All 73 frames inspected: original ears, arms and feet remain unchanged",
+    "allowed_size_drift": 0.01,
+    "published": true
+  },
+  "remembering": {
+    "frames": 73,
+    "dimensions": [
+      480,
+      480
+    ],
+    "width_drift": 0.015503875968992276,
+    "height_drift": 0.02547770700636942,
+    "geometry_pass": false,
+    "visual_review": "Rejected: size drift exceeds 1% limit; static original-mascot fallback retained",
+    "allowed_size_drift": 0.01,
+    "published": false
+  }
+}
