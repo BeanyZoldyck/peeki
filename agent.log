@@ -1,2 +1,7 @@
 Peeki online as @peeki
 owner_people is empty — no owner person resolved; Peeki will reply once texted first
+Using CPython 3.13.15 interpreter at: /usr/bin/python3
+Creating virtual environment at: .venv
+Installed 10 packages in 11ms
+Peeki online as @peeki
+hello sent to owner (chuka)
