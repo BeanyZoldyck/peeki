@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "locked_on": "2026-10-02",
+  "api": {
+    "repository": "https://github.com/RelayMessenger/Relay-Server",
+    "commit": "af7f1802cbad49485c8753cb1ad503dd97ae1ada",
+    "openapi_path": "contracts/developer/openapi.yaml",
+    "openapi_sha256": "7ca002357a04610ee2012ae59d8f0789e9d44a000388ca926ea1ed68f44d96d9",
+    "public_source": {
+      "repository": "https://github.com/RelayMessenger/Relay-SDK",
+      "commit": "ab3bb3dd6c9b173c5fde3b977681807d9f206acb",
+      "path": "contracts/relay-v1-openapi.yaml"
+    }
+  },
+  "docs": {
+    "repository": "https://github.com/RelayMessenger/Relay-Docs",
+    "commit": "79e5abe98860840a12fc46ae70ad3a42131283aa",
+    "skill_path": "skill.md",
+    "skill_sha256": "1d453e980dc015484fcf776f831e4b419493a2ecb6b9a5f1ebef13331935e45a"
+  },
+  "sdk": {
+    "repository": "https://github.com/RelayMessenger/Relay-SDK",
+    "commit": "79517a1c9fcb1c82b474cd72ba8bc10197ff363f",
+    "package_path": "packages/sdk/package.json",
+    "package_sha256": "9d5ae725fc4f9195681da434d18470053e69ea1d380e8ce1c0de39be71e845ca",
+    "package": "@relaymessenger/sdk",
+    "version": "0.3.1-staging.1",
+    "dist_tag": "staging",
+    "publication_status": "Published and registry-verified on the staging dist-tag.",
+    "integrity": "sha512-wqg+3Cio8rxbRrqagknXKf7MChGwVEhQQJxXwSbl4H9gH42OkzhsAIZHBeCbsid+fB6uVZv5cF+JX5lghYxe2A=="
+  },
+  "docs_mcp": {
+    "url": "https://docs.relayapp.im/mcp",
+    "role": "discovery",
+    "authority": "Every result must agree with the locked OpenAPI before use."
+  }
+}
