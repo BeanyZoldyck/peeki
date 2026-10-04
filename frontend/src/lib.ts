@@ -1,0 +1,76 @@
+export type View = "Today" | "Live view" | "Monitors" | "Memories" | "Messages";
+export interface Status {
+  device_name: string;
+  owner_name: string;
+  timezone: string;
+  connected: boolean;
+  camera_enabled: boolean;
+  frame_age_s: number | null;
+  observed_at: string | null;
+  resolution: string | null;
+  frames_received: number;
+  state: string;
+  database_connected: boolean;
+  database_error: string;
+  vision_configured: boolean;
+  relay_connected: boolean;
+  last_error: string;
+  revision: number;
+}
+export interface Watch {
+  id: string;
+  instruction: string;
+  enabled: boolean;
+  keywords: string[];
+  active: boolean;
+}
+export interface Memory {
+  id: string;
+  description: string;
+  change_description: string;
+  observed_at: string;
+  previous_observed_at: string | null;
+  kind: string;
+  saved: boolean;
+  metadata: { elapsed_seconds?: number };
+}
+export interface Message {
+  role: "user" | "assistant";
+  content: string;
+  created_at?: string;
+}
+export interface Notice {
+  id: string;
+  status: string;
+  created_at: string;
+  error: string | null;
+  payload: { description?: string };
+}
+export interface Dashboard {
+  status: Status;
+  watches: Watch[];
+  observations: Memory[];
+  messages: Message[];
+  stats: { memories: number; watches: number; notifications: number };
+  notifications: Notice[];
+}
+
+export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, {
+    ...init,
+    headers: { "Content-Type": "application/json", ...init?.headers },
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new Error(
+      typeof body.detail === "string"
+        ? body.detail
+        : `Request failed (${response.status})`,
+    );
+  }
+  return response.json();
+}
+
+export function post<T>(path: string, body: unknown): Promise<T> {
+  return api<T>(path, { method: "POST", body: JSON.stringify(body) });
+}
