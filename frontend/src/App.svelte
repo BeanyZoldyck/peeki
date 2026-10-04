@@ -2,8 +2,9 @@
   import { onMount, tick } from "svelte";
   import Icon from "./Icon.svelte";
   import Mascot from "./Mascot.svelte";
+  import Companion from "./Companion.svelte";
   import Modal from "./Modal.svelte";
-  import { api, post } from "./lib";
+  import { api, post, companionImage, ApiError } from "./lib";
   import type { Dashboard, Memory, Message, Status, View, Watch } from "./lib";
 
   let ready = $state(false);
@@ -82,11 +83,17 @@
       if (!busy) messages = data.messages;
       lastRevision = data.status.revision;
     } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        eventSource?.close();
+        authenticated = false;
+        data = null;
+      }
       error = (e as Error).message;
     }
   }
   function listen() {
     eventSource?.close();
+    if (!authenticated) return;
     eventSource = new EventSource("/api/events");
     eventSource.onmessage = (event) => {
       const next: Status = JSON.parse(event.data);
@@ -97,7 +104,18 @@
       }
     };
     eventSource.onerror = () => {
-      if (data) data.status.connected = false;
+      // SSE hides the HTTP status. Check the session rather than confusing
+      // an expired login with a disconnected camera or retrying 401 forever.
+      const source = eventSource;
+      void api<{ authenticated: boolean }>("/api/session")
+        .then((session) => {
+          if (source !== eventSource || session.authenticated) return;
+          source?.close();
+          authenticated = false;
+          data = null;
+          error = "Your session expired. Unlock your Peeki portal again.";
+        })
+        .catch(() => {});
     };
   }
   async function unlock(event: SubmitEvent) {
@@ -500,9 +518,11 @@
             <Mascot state={mascotState} large /><span class="mascot-label"
               ><i class:busy></i>{busy
                 ? "THINKING · ONE LITTLE MOMENT"
-                : status?.connected
-                  ? "WATCHING · TAKING IT ALL IN"
-                  : "IDLE · READY TO CHAT"}</span
+                : status && !status.camera_enabled
+                  ? "RESTING · MEMORIES SAFE & SOUND"
+                  : status?.connected
+                    ? "WATCHING · TAKING IT ALL IN"
+                    : "IDLE · READY TO CHAT"}</span
             >
           </div>
         </section>
@@ -563,51 +583,80 @@
                   >
                 </div>
                 <span class="pill" class:live={status?.connected}
-                  ><i class="status-dot" class:green={status?.connected}
-                  ></i>{status?.connected ? "LIVE" : "OFFLINE"}</span
+                  ><i
+                    class="status-dot"
+                    class:green={status?.connected && status.camera_enabled}
+                  ></i>{status && !status.camera_enabled
+                    ? "RESTING"
+                    : status?.connected
+                      ? "LIVE"
+                      : "OFFLINE"}</span
                 >
               </div>
               <div class="camera-content">
-                <div class="camera-stage" class:expanded={view === "Live view"}>
-                  {#if status?.camera_enabled && status.frame_age_s !== null && status.frame_age_s !== undefined}
-                    <img
-                      class="camera-feed"
-                      src={"/api/camera/stream?v=" + feedVersion}
-                      alt="Live view from Peeki’s ESP32 camera"
-                    />
-                    {#if !status.connected}<div class="stale-overlay">
-                        <Icon name="offline" /><strong
-                          >Last frame · camera reconnecting</strong
-                        >
-                      </div>{/if}
-                  {:else}<div class="camera-empty">
-                      <span class="camera-empty-icon"
-                        ><Icon
-                          name={status?.camera_enabled ? "camera" : "pause"}
-                          size={29}
-                        /></span
-                      ><strong
-                        >{status?.camera_enabled
-                          ? "A little window, waiting to open."
-                          : "A little rest for Peeki’s eyes."}</strong
+                <div
+                  class="camera-window"
+                  class:asleep={status && !status.camera_enabled}
+                >
+                  {#if status && !status.camera_enabled}
+                    <div class="camera-sleeper">
+                      <Companion scene="sleeping" />
+                      <span class="sleep-letters" aria-hidden="true"
+                        ><i>z</i><i>z</i><i>z</i></span
                       >
-                      <p>
-                        {status?.camera_enabled
-                          ? "Your camera’s view will appear here when Peeki connects."
-                          : "Capture is paused. Your memories are still here."}
-                      </p>
-                      <span class="pill">ESP32-CAM · WI-FI</span>
-                    </div>{/if}
-                  <span class="feed-label"
-                    ><span class="status-dot" class:green={status?.connected}
-                    ></span>PEEKI’S VIEW</span
+                    </div>
+                  {/if}
+                  <div
+                    class="camera-stage"
+                    class:expanded={view === "Live view"}
+                    class:asleep={status && !status.camera_enabled}
                   >
-                  {#if showReticle}<div
-                      class="reticle"
-                      aria-label="Center an object here"
+                    {#if status?.camera_enabled && status.frame_age_s !== null && status.frame_age_s !== undefined}
+                      <img
+                        class="camera-feed"
+                        src={"/api/camera/stream?v=" + feedVersion}
+                        alt="Live view from Peeki’s ESP32 camera"
+                      />
+                      {#if !status.connected}<div class="stale-overlay">
+                          <Icon name="offline" /><strong
+                            >Last frame · camera reconnecting</strong
+                          >
+                        </div>{/if}
+                    {:else}<div class="camera-empty">
+                        {#if status?.camera_enabled}<span
+                            class="camera-empty-icon"
+                            ><Icon
+                              name={status?.camera_enabled ? "camera" : "pause"}
+                              size={29}
+                            /></span
+                          >{/if}
+                        <strong
+                          >{status?.camera_enabled
+                            ? "A little window, waiting to open."
+                            : "A little rest for Peeki’s eyes."}</strong
+                        >
+                        <p>
+                          {status?.camera_enabled
+                            ? "Your camera’s view will appear here when Peeki connects."
+                            : "Capture is paused. Your memories are still here."}
+                        </p>
+                        <span class="pill">ESP32-CAM · WI-FI</span>
+                      </div>{/if}
+                    <span class="feed-label"
+                      ><span
+                        class="status-dot"
+                        class:green={status?.connected && status.camera_enabled}
+                      ></span>{status && !status.camera_enabled
+                        ? "PEEKI’S NAP SPOT"
+                        : "PEEKI’S VIEW"}</span
                     >
-                      <span></span>
-                    </div>{/if}
+                    {#if showReticle && status?.camera_enabled}<div
+                        class="reticle"
+                        aria-label="Center an object here"
+                      >
+                        <span></span>
+                      </div>{/if}
+                  </div>
                 </div>
                 {#if view === "Today"}<div class="camera-aside">
                     <span class="eyebrow">LOOKING OUT FOR</span
@@ -681,7 +730,7 @@
               </div>
               <div class="chat-body" bind:this={chatBody} aria-live="polite">
                 {#if !messages.length}<div class="chat-empty">
-                    <img src="/media/mascot.png" alt="Peeki" />
+                    <div class="chat-still"><Companion scene="greeting" /></div>
                     <h3>A penny for your thoughts?</h3>
                     <p>
                       Ask about a moment, teach a new watch,<br />or just say a
@@ -727,9 +776,12 @@
                     </div>
                   </div>{/each}
                 {#if busy}<div class="typing-indicator">
-                    <img src="/media/mascot.png" alt="" /><span
-                      ><i></i><i></i><i></i></span
-                    ><small>Peeki’s having a little think…</small>
+                    <img
+                      src={companionImage("thinking")}
+                      alt="Peeki is thinking"
+                    /><span><i></i><i></i><i></i></span><small
+                      >Peeki’s having a little think…</small
+                    >
                   </div>{/if}
               </div>
               <form class="chat-composer" onsubmit={send}>
@@ -829,6 +881,14 @@
       {/if}
 
       {#if view === "Monitors"}
+        <section class="companion-shelf watch-shelf">
+          <div class="shelf-bear">
+            <Companion
+              scene={status?.camera_enabled ? "watching" : "sleeping"}
+            />
+          </div>
+          <span class="shelf-detail" aria-hidden="true">✧</span>
+        </section>
         <div class="section-heading">
           <span class="subtle"
             >{activeWatches.length} active · semantic matches, not exact keywords</span
@@ -837,7 +897,7 @@
           >
         </div>
         {#if !data?.watches.length}<div class="large-empty">
-            <Mascot />
+            <span class="empty-lookout" aria-hidden="true">✧</span>
             <h2>What should I keep an eye on?</h2>
             <p>
               People at the door. A pet on the couch. Your printer finishing.<br
@@ -898,6 +958,12 @@
       {/if}
 
       {#if view === "Memories"}
+        <section class="companion-shelf memory-shelf">
+          <div class="shelf-bear"><Companion scene="remembering" /></div>
+          <div class="little-books" aria-hidden="true">
+            <i></i><i></i><i></i>
+          </div>
+        </section>
         <form
           class="memory-search"
           onsubmit={(e) => {

@@ -8,4 +8,10 @@ import "@fontsource/nunito/latin-800.css";
 import "./style.css";
 import App from "./App.svelte";
 
-mount(App, { target: document.getElementById("app")! });
+if (location.hostname === "peeki.tech" && location.protocol === "http:") {
+  location.replace(
+    `https://peeki.tech${location.pathname}${location.search}${location.hash}`,
+  );
+} else {
+  mount(App, { target: document.getElementById("app")! });
+}

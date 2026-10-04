@@ -18,10 +18,8 @@ test("portal login, watches, navigation and responsive layout", async ({
   await expect(
     page.getByRole("heading", { name: /A little eye/ }),
   ).toBeVisible();
-  await expect(page.locator("video")).toHaveAttribute(
-    "src",
-    "/media/listening.mp4",
-  );
+  await expect(page.locator("video")).toHaveCount(0);
+  await expect(page.locator(".hero-character .mascot-video")).toBeVisible();
   await page.screenshot({
     path: "/tmp/opencode/peeki-desktop.png",
     fullPage: true,

@@ -23,7 +23,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -112,6 +112,12 @@ def create_app(settings=None):
 
     @app.middleware("http")
     async def headers(request, call_next):
+        # The public portal uses Secure cookies. Local HTTP remains available
+        # for development and the camera; public HTTP must not serve the app.
+        if request.url.hostname == "peeki.tech" and (
+            request.headers.get("x-forwarded-proto", request.url.scheme) == "http"
+        ):
+            return RedirectResponse(str(request.url.replace(scheme="https")), status_code=307)
         origin = request.headers.get("origin")
         if request.method not in ("GET", "HEAD", "OPTIONS") and origin:
             if urlparse(origin).netloc != request.headers.get("host"):

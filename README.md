@@ -160,6 +160,36 @@ an explicit error rather than acknowledging an incomplete recovery.
 
 ## Checks
 
+### Page companions
+
+All portal mascots are **static pictures**, with no mascot video playback.
+Sleeping rests at the paused camera bezel, reading sits on the Memories shelf,
+the lookout accompanies Monitors, and greeting/thinking pictures appear in chat.
+Overview, login, chat headers and Settings retain their original layout; the
+original hero/login reference frame is used rather than replacing it with a new pose.
+Five fresh reference-based stills were generated with `grok-imagine-image-2.0`
+and inspected at full resolution before publication. Images use transparent
+backgrounds and contain scaling to preserve their proportions. No generation
+runs from the portal.
+
+`PYTHONPATH=. uv run python loops/04_page_companions.py` resumes existing assets
+and saved video jobs. Its persistent `loops/companions/generation.json` reserves
+cost before submission, caps reservations at $3, and refuses paid retries. This
+initial batch reserved $1.50 conservatively. One controlled retry reserved $0.80
+more, followed by $0.60 for the final five stills, for $2.90 total; that is a
+conservative budget estimate, not an invoice.
+Generation uses the backend's xAI key only. Do not delete the ledger to rerun.
+`loops/06_still_poses.py` separates still generation from manual publication.
+The animation generation scripts and rejected clips are retained as historical work, not
+part of the portal. No further generation is planned. There is no approved video
+allowlist or runtime video-loading logic in the mascot components.
+
+`npx playwright test e2e/companions.spec.ts` in `frontend/` checks the page
+placements, absence of video requests, chat thinking state, reduced motion and mobile
+layout with mocked APIs (no changes to the real camera or watches).
+
+### Backend and hardware
+
 ```sh
 uv run ruff check peeki agent.py scripts tests
 uv run pytest

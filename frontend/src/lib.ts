@@ -1,4 +1,7 @@
 export type View = "Today" | "Live view" | "Monitors" | "Memories" | "Messages";
+// New art must bypass browser/Cloudflare caches of the earlier rejected PNGs.
+export const companionImage = (scene: string) =>
+  `/media/companions/${scene}.png?v=stills-20261004-v3`;
 export interface Status {
   device_name: string;
   owner_name: string;
@@ -55,6 +58,15 @@ export interface Dashboard {
   notifications: Notice[];
 }
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public status: number,
+  ) {
+    super(message);
+  }
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
@@ -62,10 +74,11 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    throw new Error(
+    throw new ApiError(
       typeof body.detail === "string"
         ? body.detail
         : `Request failed (${response.status})`,
+      response.status,
     );
   }
   return response.json();
