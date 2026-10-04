@@ -5,12 +5,13 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image
 
 from agent import PeekiAgent
-from peeki.calls import HEIGHT, WIDTH, SilentCall, render_video
+from peeki.calls import HEIGHT, WIDTH, PeekiCall, render_video, speech_text
 from peeki.config import Settings
 from peeki.db import utcnow
 from peeki.server import create_app
@@ -64,7 +65,7 @@ async def test_calls_are_owner_only_deduplicated_and_canceled_on_hangup(monkeypa
         started.set()
         await session.done.wait()
 
-    monkeypatch.setattr(SilentCall, "run", run)
+    monkeypatch.setattr(PeekiCall, "run", run)
     event = {
         "event_type": "call.created",
         "data": {
@@ -92,8 +93,8 @@ async def test_calls_are_owner_only_deduplicated_and_canceled_on_hangup(monkeypa
     assert not agent.calls
 
 
-async def test_only_committed_speech_triggers_turns_and_no_tts_is_used():
-    session = SilentCall(SimpleNamespace(), "test", "owner")
+async def test_only_committed_speech_triggers_turns():
+    session = PeekiCall(SimpleNamespace(), "test", "owner")
     keep_open = asyncio.Event()
 
     async def socket():
@@ -118,7 +119,7 @@ async def test_call_turn_reuses_shared_brain_and_idempotent_send_after_failure()
         call_grok=object(),
         relay=SimpleNamespace(chats=SimpleNamespace(messages=SimpleNamespace(send=send))),
     )
-    session = SilentCall(agent, "test", "owner")
+    session = PeekiCall(agent, "test", "owner")
     session.turns.put_nowait(("stable-turn-id", "Is your camera paused?"))
     task = asyncio.create_task(session.answer_turns())
     async with asyncio.timeout(5):
@@ -130,10 +131,11 @@ async def test_call_turn_reuses_shared_brain_and_idempotent_send_after_failure()
     assert agent.answer.call_args.kwargs["grok"] is agent.call_grok
     assert agent.answer.call_args.args[1] == "stable-turn-id"
     assert send.call_args_list[0] == send.call_args_list[1]
+    assert session.speech_queue.qsize() == 1
 
 
 def test_audio_backpressure_ends_call_instead_of_altering_commands():
-    session = SilentCall(SimpleNamespace(), "test", "owner")
+    session = PeekiCall(SimpleNamespace(), "test", "owner")
     frame = SimpleNamespace(
         sample_rate=16000, channel_count=1, samples=np.zeros(320, dtype=np.int16)
     )
@@ -141,6 +143,59 @@ def test_audio_backpressure_ends_call_instead_of_altering_commands():
         session.receive_audio(frame)
     assert session.done.is_set()
     assert isinstance(session.failure, RuntimeError)
+
+
+def test_speech_omits_evidence_ids_and_formatting():
+    assert (
+        speech_text("**Saved it.** [memory:abc-123] See [notes](https://peeki.tech).")
+        == "Saved it.  See notes."
+    )
+
+
+async def test_selected_voice_streams_pcm_to_relay():
+    from peeki.calls import VOICE_SETTINGS
+
+    pcm = np.array([1000, -1000] * 3000, dtype="<i2").tobytes()
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, content=pcm)
+
+    agent = SimpleNamespace(settings=Settings(elevenlabs_key="test-key"))
+    session = PeekiCall(agent, "test", "owner")
+    transport = SimpleNamespace(
+        queued_audio_ms=lambda: 0, write_audio=AsyncMock(), wait_for_playout=AsyncMock()
+    )
+    session.transport = transport
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        session.tts_client = client
+        await session.speak("Hello! [memory:some-uuid]", session.speech_revision)
+    request = requests[0]
+    assert request.url.path == "/v1/text-to-speech/BRruTxiLM2nszrcCIpz1/stream"
+    assert request.url.params["output_format"] == "pcm_24000"
+    body = json.loads(request.content)
+    assert body["model_id"] == "eleven_multilingual_v2"
+    assert body["voice_settings"] == VOICE_SETTINGS
+    assert "memory:" not in body["text"]
+    frames = [call.args[0] for call in transport.write_audio.call_args_list]
+    assert b"".join(frame.samples.tobytes() for frame in frames) == pcm
+    assert all(frame.sample_rate == 24000 and frame.channel_count == 1 for frame in frames)
+    transport.wait_for_playout.assert_awaited_once()
+
+
+async def test_interruption_cancels_synthesis_clears_playout_and_obsolete_replies():
+    session = PeekiCall(SimpleNamespace(), "test", "owner")
+    cleared = []
+    session.transport = SimpleNamespace(clear_audio=lambda: cleared.append(True))
+    session.speech_queue.put_nowait(("old reply", 0))
+    session.speech_task = asyncio.create_task(asyncio.Event().wait())
+    session.interrupt_speech()
+    await asyncio.gather(session.speech_task, return_exceptions=True)
+    assert session.speech_task.cancelled()
+    assert session.speech_revision == 1
+    assert session.speech_queue.empty()
+    assert cleared == [True]
 
 
 async def test_call_startup_joins_before_muting_and_cleans_up(monkeypatch):
@@ -166,8 +221,11 @@ async def test_call_startup_joins_before_muting_and_cleans_up(monkeypatch):
 
         def set_muted(self, muted):
             assert self.connected, "Mute cannot be sent before the room connects"
-            assert muted is True
-            sequence.append("mute")
+            assert muted is False
+            sequence.append("unmute")
+
+        def clear_audio(self):
+            pass
 
         def close(self):
             sequence.append("close")
@@ -190,13 +248,13 @@ async def test_call_startup_joins_before_muting_and_cleans_up(monkeypatch):
     monkeypatch.setattr(relaymessenger.calls, "RelayCallTransport", Transport)
     monkeypatch.setattr(peeki.calls.websockets, "connect", lambda *args, **kwargs: SocketContext())
     for name in ("send_audio", "read_transcripts", "answer_turns"):
-        monkeypatch.setattr(SilentCall, name, wait)
-    monkeypatch.setattr(SilentCall, "send_video", end)
+        monkeypatch.setattr(PeekiCall, name, wait)
+    monkeypatch.setattr(PeekiCall, "send_video", end)
     agent = SimpleNamespace(
         relay=SimpleNamespace(base_url="https://api.relayapp.im"),
         settings=SimpleNamespace(elevenlabs_key="test-not-a-secret"),
     )
-    session = SilentCall(agent, "test-call", "owner")
+    session = PeekiCall(agent, "test-call", "owner")
     await session.run()
-    assert sequence == ["publish", "stt-open", "connect", "mute", "stt-close", "close"]
+    assert sequence == ["publish", "stt-open", "connect", "unmute", "stt-close", "close"]
     assert session.done.is_set()

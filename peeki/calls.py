@@ -1,6 +1,6 @@
-"""Silent Relay calls: ElevenLabs STT, shared Grok tools, live camera + captions.
+"""Relay calls: ElevenLabs STT/TTS, shared Grok tools, live camera + captions.
 
-No TTS provider, voice ID, generated avatar, or recorded audio/video. Only final
+No generated avatar or recorded audio/video. Only final
 speech transcripts enter the same text conversation as Relay messages.
 """
 
@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import logging
+import re
 import textwrap
 from uuid import uuid4
 
@@ -19,12 +20,26 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 log = logging.getLogger("peeki.calls")
 WIDTH, HEIGHT = 640, 640
+VOICE_SETTINGS = {
+    "stability": 0.4,
+    "similarity_boost": 0.75,
+    "style": 0.5,
+    "use_speaker_boost": True,
+    "speed": 1.0,
+}
 STT_URL = (
     "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
     "?model_id=scribe_v2_realtime&audio_format=pcm_16000"
     "&commit_strategy=vad&vad_silence_threshold_secs=0.8"
     "&include_timestamps=false"
 )
+
+
+def speech_text(text):
+    """Don't read evidence UUIDs and Markdown formatting aloud."""
+    text = re.sub(r"\[memory:[^\]]+\]", "", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    return re.sub(r"[*`#]", "", text).strip()
 
 
 def render_video(jpeg, caption, heard=""):
@@ -44,7 +59,7 @@ def render_video(jpeg, caption, heard=""):
             fill="#fef0ca",
         )
     draw.rectangle((0, 480, WIDTH, HEIGHT), fill="#faf8f5")
-    draw.text((16, 490), "PEEKI  /  SILENT CALL", font=font, fill="#96704f")
+    draw.text((16, 490), "PEEKI  /  CALL", font=font, fill="#96704f")
     # Full text also arrives in Relay chat; the video has bounded captions.
     lines = textwrap.wrap(caption, width=57)[:4]
     for index, line in enumerate(lines):
@@ -54,7 +69,7 @@ def render_video(jpeg, caption, heard=""):
     return canvas.tobytes()
 
 
-class SilentCall:
+class PeekiCall:
     def __init__(self, agent, call_id, chat_id):
         self.agent, self.call_id, self.chat_id = agent, call_id, chat_id
         self.done = asyncio.Event()
@@ -63,6 +78,22 @@ class SilentCall:
         self.caption = ""
         self.heard = ""
         self.failure = None
+        self.transport = None
+        self.tts_client = None
+        self.speech_queue = asyncio.Queue(maxsize=8)
+        self.speech_task = None
+        self.speech_revision = 0
+        self.in_utterance = False
+        self.voice_failed = False
+
+    def interrupt_speech(self):
+        self.speech_revision += 1
+        if self.speech_task:
+            self.speech_task.cancel()
+        if self.transport:
+            self.transport.clear_audio()
+        while not self.speech_queue.empty():
+            self.speech_queue.get_nowait()
 
     def receive_audio(self, frame):
         if self.done.is_set():
@@ -97,12 +128,20 @@ class SilentCall:
         async for raw in socket:
             event = json.loads(raw)
             kind = event.get("message_type", "")
+            if (
+                kind in ("partial_transcript", "committed_transcript")
+                and event.get("text", "").strip()
+            ):
+                if not self.in_utterance:
+                    self.interrupt_speech()
+                    self.in_utterance = True
             if kind == "committed_transcript":
                 text = event.get("text", "").strip()
                 if text:
                     self.heard = text
                     self.caption = ""
                     self.turns.put_nowait((f"call-{self.call_id}-{uuid4()}", text))
+                self.in_utterance = False
             elif kind in ("session_started", "partial_transcript", "warning"):
                 continue
             elif event.get("error"):
@@ -113,6 +152,7 @@ class SilentCall:
     async def answer_turns(self):
         while True:
             request_id, text = await self.turns.get()
+            revision = self.speech_revision
             # Retries reuse the stored reply and tool request IDs. Never reflash
             # or recreate a watch just because a Relay send was uncertain.
             for attempt in range(3):
@@ -122,9 +162,9 @@ class SilentCall:
                         request_id,
                         text,
                         context={
-                            "channel": "silent_relay_call",
+                            "channel": "voice_relay_call",
                             "call_id": self.call_id,
-                            "instructions": "Reply briefly in text. You have no speaking voice. Replies are captioned on the ESP32 video and sent to Relay chat.",
+                            "instructions": "You are on a voice call. Reply naturally in one or two short sentences, with no Markdown lists. Your words will be spoken in the selected Goofy Cartoon Kid voice, captioned on the ESP32 video, and sent to Relay chat. Use the same tools as text chat; never invent observations or claim actions succeeded before tool results.",
                         },
                         grok=self.agent.call_grok,
                     )
@@ -140,6 +180,8 @@ class SilentCall:
                             },
                         },
                     )
+                    if revision == self.speech_revision and not self.done.is_set():
+                        self.speech_queue.put_nowait((reply, revision))
                     break
                 except asyncio.CancelledError:
                     raise
@@ -147,6 +189,66 @@ class SilentCall:
                     if attempt == 2:
                         raise
                     await asyncio.sleep(1 + attempt)
+
+    async def speak(self, text, revision):
+        import numpy as np
+        from relaymessenger.calls import RelayAudioFrame
+
+        text = speech_text(text)
+        if not text:
+            return
+        settings = self.agent.settings
+        async with self.tts_client.stream(
+            "POST",
+            f"https://api.elevenlabs.io/v1/text-to-speech/{settings.call_voice_id}/stream",
+            params={"output_format": "pcm_24000"},
+            headers={"xi-api-key": settings.elevenlabs_key},
+            json={
+                "text": text,
+                "model_id": settings.call_tts_model,
+                "voice_settings": VOICE_SETTINGS,
+            },
+        ) as response:
+            response.raise_for_status()
+            async for chunk in response.aiter_bytes(chunk_size=4800):
+                if self.done.is_set() or revision != self.speech_revision:
+                    return
+                if len(chunk) % 2:
+                    raise RuntimeError("Invalid PCM16 speech response")
+                # Bound queued playout to about a second, keeping interruption
+                # prompt and avoiding buffering the entire generated sentence.
+                while self.transport.queued_audio_ms() > 1000:
+                    await asyncio.sleep(0.05)
+                await self.transport.write_audio(
+                    RelayAudioFrame(np.frombuffer(chunk, dtype="<i2").copy(), 24000, 1)
+                )
+        await self.transport.wait_for_playout()
+
+    async def speak_replies(self):
+        while True:
+            text, revision = await self.speech_queue.get()
+            if self.voice_failed or revision != self.speech_revision:
+                continue
+            self.speech_task = asyncio.create_task(self.speak(text, revision))
+            try:
+                await self.speech_task
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                # The caller interrupted the child TTS task; keep listening.
+            except Exception as exc:
+                self.voice_failed = True
+                self.transport.clear_audio()
+                status = (
+                    exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                )
+                log.warning(
+                    "Call voice unavailable (%s, HTTP %s); captions remain active",
+                    type(exc).__name__,
+                    status,
+                )
+            finally:
+                self.speech_task = None
 
     async def send_video(self, source):
         from relaymessenger.calls import RelayVideoFrame
@@ -189,29 +291,31 @@ class SilentCall:
         transport.on("audio", self.receive_audio)
         transport.on("ended", lambda *_: self.done.set())
         source = VideoSource(WIDTH, HEIGHT)
+        self.transport = transport
         tasks = []
         try:
             await transport.publish_track(
                 LocalVideoTrack.create_video_track("peeki-camera", source)
             )
             # The join deadline is shorter than Relay's 32-second ring timeout.
-            async with websockets.connect(
-                STT_URL,
-                additional_headers={"xi-api-key": self.agent.settings.elevenlabs_key},
-                open_timeout=10,
-            ) as socket:
+            async with (
+                websockets.connect(
+                    STT_URL,
+                    additional_headers={"xi-api-key": self.agent.settings.elevenlabs_key},
+                    open_timeout=10,
+                ) as socket,
+                httpx.AsyncClient(timeout=httpx.Timeout(45, connect=10)) as tts_client,
+            ):
+                self.tts_client = tts_client
                 await asyncio.wait_for(transport.connect(), timeout=20)
-                # Mute is a room-state message, so it requires a joined room.
-                # No audio is ever written, including during connection.
-                transport.set_muted(True)
-                log.info("Silent call connected: %s", self.call_id)
+                # Room-state updates require a joined room.
+                transport.set_muted(False)
+                log.info("Voice call connected: %s", self.call_id)
                 self.turns.put_nowait(
                     (
                         f"call-{self.call_id}-greeting",
-                        "The owner just joined this silent Relay call. Greet them briefly, "
-                        "explaining that you can hear them, but have no voice: replies appear "
-                        "as captions and Relay chat text. The video shows your ESP32 camera "
-                        "only if enabled and fresh. Do not run any tools for this greeting.",
+                        "The owner just joined this voice Relay call. Greet them warmly in one short sentence. "
+                        "Do not invent camera observations or run tools for this greeting.",
                     )
                 )
                 tasks = [
@@ -220,6 +324,7 @@ class SilentCall:
                         self.send_audio(socket),
                         self.read_transcripts(socket),
                         self.answer_turns(),
+                        self.speak_replies(),
                         self.send_video(source),
                         self.done.wait(),
                     )
@@ -231,10 +336,11 @@ class SilentCall:
                     raise self.failure
         finally:
             self.done.set()
+            self.interrupt_speech()
             for task in tasks:
                 task.cancel()
             for task in tasks:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
             transport.close()
-            log.info("Silent call closed: %s", self.call_id)
+            log.info("Voice call closed: %s", self.call_id)

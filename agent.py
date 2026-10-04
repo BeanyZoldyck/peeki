@@ -16,7 +16,7 @@ from relaymessenger import Relay
 from relaymessenger.websocket import run_websocket
 
 from peeki.brain import respond
-from peeki.calls import SilentCall
+from peeki.calls import PeekiCall
 from peeki.config import ROOT, Settings
 from peeki.vision import Grok
 
@@ -83,7 +83,7 @@ class PeekiAgent:
             # Do not disclose a private device to another chat or join twice.
             await self.relay.calls.end(call_id)
             return
-        session = SilentCall(self, call_id, call["chat_id"])
+        session = PeekiCall(self, call_id, call["chat_id"])
         self.calls[call_id] = session
 
         async def run_call():
@@ -284,7 +284,7 @@ class PeekiAgent:
             owner_file.write_text(json.dumps(self.owner))
         log.info("Peeki online as @%s", self.handle)
         log.info(
-            "Relay calls available: %s; silent speech recognition configured: %s",
+            "Relay calls available: %s; ElevenLabs speech configured: %s",
             me.get("calls_enabled", False),
             bool(self.settings.elevenlabs_key),
         )
