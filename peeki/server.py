@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -281,7 +282,24 @@ def create_app(settings=None):
             await websocket.close(code=1008)
             return
         await websocket.accept()
-        await websocket.send_json(runtime.device_config())
+        queue = asyncio.Queue()
+        send_lock = asyncio.Lock()
+        runtime.device_commands.add(queue)
+
+        async def send(payload):
+            async with send_lock:
+                await websocket.send_json(payload)
+
+        async def commands():
+            while True:
+                command = await queue.get()
+                if command["expires_at"] <= time.time():
+                    runtime.acknowledge_torch({**command, "status": "expired"})
+                    continue
+                await send(command)
+
+        await send(runtime.device_config())
+        sender = asyncio.create_task(commands())
         try:
             while True:
                 message = await websocket.receive()
@@ -303,12 +321,23 @@ def create_app(settings=None):
                     )
                     await runtime.ingest(packet[12:], boot, sequence, captured_at)
                 else:
-                    await runtime.heartbeat()
-                await websocket.send_json(runtime.device_config())
+                    text = message.get("text", "")
+                    if text.startswith("{"):
+                        ack = json.loads(text)
+                        if isinstance(ack, dict) and ack.get("type") == "flash_ack":
+                            runtime.acknowledge_torch(ack)
+                    else:
+                        await runtime.heartbeat()
+                await send(runtime.device_config())
         except WebSocketDisconnect:
             pass
         except ValueError:
             await websocket.close(code=1008)
+        finally:
+            runtime.device_commands.discard(queue)
+            sender.cancel()
+            with contextlib.suppress(asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
+                await sender
 
     async def latest_frame():
         runtime.live_until = time.monotonic() + 20

@@ -45,14 +45,20 @@ async def test_ingest_order_clock_and_camera_pause(runtime):
     assert runtime.frame.key == "boot-two:1"
 
 
-async def test_watch_transition_rearms_without_duplicate_notifications(runtime):
+@pytest.mark.parametrize("flash_light", [False, True])
+async def test_watch_transition_rearms_without_duplicate_notifications(runtime, flash_light):
+    commands = asyncio.Queue()
+    runtime.device_commands.add(commands)
     watch = await runtime.execute(
-        "create_watch", {"instruction": "Tell me when a person appears"}, "request-1"
+        "create_watch",
+        {"instruction": "Tell me when a person appears", "flash_light": flash_light},
+        "request-1",
     )
     again = await runtime.execute(
         "create_watch", {"instruction": "Tell me when a person appears"}, "request-1"
     )
     assert watch["id"] == again["id"]
+    assert watch["flash_light"] is flash_light
     present = False
     event = False
 
@@ -71,10 +77,12 @@ async def test_watch_transition_rearms_without_duplicate_notifications(runtime):
         [(False, False), (True, True), (True, True), (False, False), (True, True)], start=1
     ):
         await runtime.ingest(jpeg(), "watch-test", sequence)
+        runtime.last_torch -= 3  # Simulate the inference cadence without sleeping.
         await runtime.analyze(runtime.frame)
     pool = runtime.db.pool
     assert await pool.fetchval("SELECT count(*) FROM observations") == 5
     assert await pool.fetchval("SELECT count(*) FROM jobs WHERE kind='notify'") == 2
+    assert commands.qsize() == (2 if flash_light else 0)
     assert await pool.fetchval("SELECT count(*) FROM inference_runs") == 5
     logs = await runtime.execute("search_observations", {"query": "doorway"})
     assert logs["count"] == 3
@@ -82,7 +90,11 @@ async def test_watch_transition_rearms_without_duplicate_notifications(runtime):
 
 
 async def test_paused_watch_cancels_pending_and_blocks_inflight_alert(runtime):
-    watch = await runtime.execute("create_watch", {"instruction": "Person appears"}, "request")
+    commands = asyncio.Queue()
+    runtime.device_commands.add(commands)
+    watch = await runtime.execute(
+        "create_watch", {"instruction": "Person appears", "flash_light": True}, "request"
+    )
     started, release = asyncio.Event(), asyncio.Event()
 
     async def observe(*args):
@@ -103,6 +115,7 @@ async def test_paused_watch_cancels_pending_and_blocks_inflight_alert(runtime):
     release.set()
     await task
     assert await runtime.db.pool.fetchval("SELECT count(*) FROM jobs") == 0
+    assert commands.empty()
 
 
 async def test_durable_job_dedupe_and_expired_lease_recovery(runtime):

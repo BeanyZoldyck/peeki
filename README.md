@@ -124,6 +124,14 @@ reachable before moving the device into its powered box.
   Live capture targets 250 ms start-to-start without awaiting per-frame replies.
   The server sends JSON settings; idle text heartbeats keep pause/resume working.
   HTTP upload remains available for tools/tests. Ensure Cloudflare WebSockets are enabled.
+- Ask Peeki “flash your light” for a brief GPIO 4 torch pulse, or “notify me and
+  flash your light when someone enters” to create a watch with `flash_light=true`.
+  Existing watches remain notification-only. The server pushes commands over WSS
+  even while capture is paused; commands expire after three seconds and are not
+  replayed after reconnects. Firmware acknowledges starts, limits pulses to 500 ms
+  with an independent shutoff timer, and enforces a three-second cooldown. General
+  inference skips two seconds after a flash starts to allow exposure to settle.
+  Authenticated settings also provide a clock fallback when captive Wi-Fi blocks NTP.
 - Both return `camera_enabled`, `live`, `min_upload_ms`, `refresh_ms`,
   `diff_threshold`, and `server_time`.
 - JPEG limit: 1 MB / 2 megapixels. Default firmware: VGA. Preview is transient.

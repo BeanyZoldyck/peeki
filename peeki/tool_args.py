@@ -22,6 +22,7 @@ class Identify(Arguments):
 
 
 class CreateWatch(Arguments):
+    flash_light: StrictBool = False
     instruction: str = Field(min_length=1, max_length=2000)
     keywords: list[Annotated[str, Field(max_length=120)]] = Field(
         default_factory=list, max_length=20
@@ -46,6 +47,10 @@ class Camera(Arguments):
     enabled: StrictBool
 
 
+class Flash(Arguments):
+    duration_ms: int = Field(default=300, ge=50, le=500)
+
+
 MODELS = {
     "search_observations": Search,
     "get_current_view": Identify,
@@ -56,6 +61,7 @@ MODELS = {
     "forget_observations": Forget,
     "set_camera": Camera,
     "get_status": Arguments,
+    "flash_light": Flash,
 }
 
 

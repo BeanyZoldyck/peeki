@@ -47,6 +47,49 @@ class Runtime:
         self.chat_locks = defaultdict(asyncio.Lock)
         self.worker = None
         self.last_telemetry = 0.0
+        self.device_commands = set()
+        self.torch_commands = {}
+        self.last_torch = -10.0
+        self.torch_suppress_until = 0.0
+
+    def flash_light(self, request_id, duration_ms=300):
+        command_id = str(uuid5(NAMESPACE_URL, f"peeki:torch:{request_id}"))
+        if command_id in self.torch_commands:
+            command = self.torch_commands[command_id]
+            if command["status"] == "queued" and command["expires_at"] <= time.time():
+                command["status"] = "expired"
+            return self.torch_commands[command_id].copy()
+        now = time.monotonic()
+        if not self.device_commands:
+            return {"status": "offline", "error": "Camera socket is offline; no flash queued"}
+        if now - self.last_torch < 3:
+            return {"status": "cooldown", "error": "Torch cooldown is three seconds"}
+        command = {
+            "type": "flash",
+            "command_id": command_id,
+            "duration_ms": duration_ms,
+            "expires_at": time.time() + 3,
+            "status": "queued",
+        }
+        self.torch_commands[command_id] = command
+        while len(self.torch_commands) > 128:
+            del self.torch_commands[next(iter(self.torch_commands))]
+        self.last_torch = now
+        for queue in self.device_commands:
+            queue.put_nowait(command.copy())
+        return command.copy()
+
+    def acknowledge_torch(self, message):
+        command = self.torch_commands.get(message.get("command_id"))
+        if not command or command["status"] != "queued":
+            return
+        status = message.get("status")
+        if status not in {"started", "cooldown", "expired", "duplicate"}:
+            return
+        command["status"] = status
+        if status == "started":
+            # Ignore the induced lighting change, including auto-exposure settling.
+            self.torch_suppress_until = time.monotonic() + 2
 
     async def start(self):
         await self.connect_db()
@@ -119,6 +162,7 @@ class Runtime:
             "refresh_ms": 15000,
             "diff_threshold": self.settings.diff_threshold,
             "server_time": utcnow().isoformat(),
+            "server_unix": time.time(),
         }
 
     async def heartbeat(self, metadata=None):
@@ -168,6 +212,7 @@ class Runtime:
                     self.camera_enabled
                     and frame
                     and self.settings.xai_key
+                    and time.monotonic() >= self.torch_suppress_until
                     and (utcnow() - frame.received_at).total_seconds() < 35
                     and time.monotonic() - self.last_attempt >= self.settings.inference_interval
                     and (not self.previous or frame.key != self.previous.key)
@@ -217,6 +262,7 @@ class Runtime:
                         "Analysis discarded because capture or memory policy changed"
                     )
                 observation_id = uuid4()
+                flash_requests = []
                 async with self.db.pool.acquire() as conn:
                     async with conn.transaction():
                         await conn.execute(
@@ -268,6 +314,8 @@ class Runtime:
                                     },
                                     conn,
                                 )
+                                if watch["flash_light"]:
+                                    flash_requests.append(f"watch:{watch['id']}:{frame.key}")
                             if match.condition_present is not None:
                                 await conn.execute(
                                     "UPDATE watches SET active=$2,last_matched_at=CASE WHEN $2 THEN $3::timestamptz ELSE NULL END WHERE id=$1",
@@ -276,6 +324,9 @@ class Runtime:
                                     frame.observed_at,
                                 )
                         await self.record_run(conn, frame, started, "ok", usage)
+                # Only trigger hardware after the observation/watch transaction commits.
+                for flash_request in flash_requests:
+                    self.flash_light(flash_request)
                 if not question:
                     self.previous, self.previous_description = frame, result.description
                     self.last_analysis = time.monotonic()
@@ -312,6 +363,8 @@ class Runtime:
         args = validate(name, args)
         if name == "get_status":
             return self.status()
+        if name == "flash_light":
+            return self.flash_light(request_id, args["duration_ms"])
         pool = self.db.ready()
         if name == "search_observations":
             start, end = timestamp(args.get("start")), timestamp(args.get("end"))
@@ -346,12 +399,13 @@ class Runtime:
             ):
                 raise ValueError("Provide at most 20 short keywords")
             await pool.execute(
-                """INSERT INTO watches(id,device_id,instruction,keywords) VALUES($1,$2,$3,$4)
+                """INSERT INTO watches(id,device_id,instruction,keywords,flash_light) VALUES($1,$2,$3,$4,$5)
                 ON CONFLICT(id) DO NOTHING""",
                 watch_id,
                 self.settings.device_id,
                 instruction,
                 keywords,
+                args["flash_light"],
             )
             self.revision += 1
             return public(await pool.fetchrow("SELECT * FROM watches WHERE id=$1", watch_id))

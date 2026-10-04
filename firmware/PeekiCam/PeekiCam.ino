@@ -8,8 +8,10 @@
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
 #include <esp_camera.h>
+#include <esp_timer.h>
 #include <img_converters.h>
 #include <time.h>
+#include <sys/time.h>
 #if __has_include("config.h")
 #include "config.h"
 #else
@@ -29,6 +31,19 @@ static uint32_t lastReconnect = 0, lastPortal = 0, disconnectedAt = 0;
 static char bootId[20];
 static String authHeaders, serverHost;
 static WebSocketsClient socket;
+static uint32_t torchOffAt = 0, lastTorch = 0;
+static bool torchOn = false, haveFlashed = false;
+static String lastFlashId;
+static esp_timer_handle_t torchTimer = nullptr;
+
+void torchTimeout(void *) { digitalWrite(4, LOW); }
+
+void serviceTorch() {
+  if (torchOn && int32_t(millis() - torchOffAt) >= 0) {
+    digitalWrite(4, LOW); torchOn = false;
+    Serial.println("[Torch] off");
+  }
+}
 
 bool initCamera() {
   camera_config_t c = {};
@@ -50,6 +65,37 @@ bool initCamera() {
 void applyConfig(uint8_t *payload, size_t length) {
   JsonDocument doc;
   if (deserializeJson(doc, payload, length)) return;
+  if (doc["type"] == "flash") {
+    String id = doc["command_id"] | "";
+    if (!id.length() || id.length() > 64) return;
+    uint32_t now = millis();
+    const char *status = "started";
+    double expires = doc["expires_at"] | 0.0;
+    if (id == lastFlashId) status = "duplicate";
+    else if (time(nullptr) < 1700000000 || expires <= double(time(nullptr))) status = "expired";
+    else if (haveFlashed && now - lastTorch < 3000) status = "cooldown";
+    else if (!torchTimer) status = "expired";
+    else {
+      uint32_t duration = constrain(doc["duration_ms"] | 300, 50, 500);
+      esp_timer_stop(torchTimer);
+      if (esp_timer_start_once(torchTimer, duration * 1000ULL) != ESP_OK) return;
+      digitalWrite(4, HIGH); torchOn = true; torchOffAt = now + duration;
+      lastTorch = now; haveFlashed = true;
+      Serial.printf("[Torch] on %lu ms\n", (unsigned long)duration);
+    }
+    lastFlashId = id;
+    Serial.printf("[Torch] command %s, clock %lld, expires %.0f\n", status, (long long)time(nullptr), expires);
+    JsonDocument ack; ack["type"] = "flash_ack"; ack["command_id"] = id; ack["status"] = status;
+    String body; serializeJson(ack, body); socket.sendTXT(body);
+    return;
+  }
+  // Captive Wi-Fi can block NTP. Trusted WSS settings provide a clock fallback.
+  double serverTime = doc["server_unix"] | 0.0;
+  if (serverTime > 1700000000 && fabs(serverTime - double(time(nullptr))) > 5) {
+    timeval tv = {}; tv.tv_sec = time_t(serverTime);
+    tv.tv_usec = long((serverTime - double(tv.tv_sec)) * 1000000);
+    settimeofday(&tv, nullptr);
+  }
   bool nextEnabled = doc["camera_enabled"] | captureEnabled;
   if (nextEnabled && !captureEnabled) { haveBaseline = false; forceRefresh = true; }
   captureEnabled = nextEnabled; live = doc["live"] | false;
@@ -115,6 +161,9 @@ void connectWifi() {
 void setup() {
   Serial.begin(115200); delay(500);
   pinMode(4, OUTPUT); digitalWrite(4, LOW);
+  esp_timer_create_args_t timerArgs = {};
+  timerArgs.callback = torchTimeout; timerArgs.name = "torch-off";
+  esp_timer_create(&timerArgs, &torchTimer);
   pinMode(STATUS_LED, OUTPUT); digitalWrite(STATUS_LED, HIGH);
   snprintf(bootId, sizeof(bootId), "%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
   packet = (uint8_t *)ps_malloc(PACKET_SIZE);
@@ -128,6 +177,7 @@ void setup() {
 }
 
 void loop() {
+  serviceTorch();
   uint32_t now = millis();
   if (WiFi.status() != WL_CONNECTED) {
     if (now - lastReconnect > 15000) connectWifi();
