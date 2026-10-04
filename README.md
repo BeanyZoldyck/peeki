@@ -92,6 +92,7 @@ Provision a private device config after local settings are generated:
 ```sh
 uv run scripts/configure.py --firmware --mguest-sketch ~/S/ECE471/Project1/AI_Thinker_MGuest/AI_Thinker_MGuest.ino
 arduino-cli lib install ArduinoJson
+arduino-cli lib install WebSockets
 arduino-cli compile --fqbn esp32:esp32:esp32cam firmware/PeekiCam
 ```
 
@@ -109,7 +110,7 @@ arduino-cli upload --fqbn esp32:esp32:esp32cam --port /dev/ttyUSB0 firmware/Peek
 
 Do not run the serial viewer while flashing the same port. The new sketch's serial
 diagnostics use **115200 baud**. It has no serial video output: the camera sends
-JPEGs directly to `https://peeki.tech/api/device/frames`. Check that hostname is
+JPEGs directly to `wss://peeki.tech/api/device/socket`. Check that hostname is
 reachable before moving the device into its powered box.
 
 ### Device HTTP contract
@@ -117,6 +118,12 @@ reachable before moving the device into its powered box.
 - `POST /api/device/frames`: JPEG body, `Authorization: Bearer <device token>`,
   `X-Boot-Id`, `X-Frame-Sequence`, optional timezone-aware `X-Captured-At`.
 - `POST /api/device/heartbeat`: same token; poll even while capture is paused.
+- Firmware uses persistent `wss://peeki.tech/api/device/socket`, authenticated by
+  the same device token and `X-Boot-Id`. Each binary message is little-endian
+  `[JPEG length:uint32][sequence:uint32][capture Unix seconds:uint32][JPEG]`.
+  Live capture targets 250 ms start-to-start without awaiting per-frame replies.
+  The server sends JSON settings; idle text heartbeats keep pause/resume working.
+  HTTP upload remains available for tools/tests. Ensure Cloudflare WebSockets are enabled.
 - Both return `camera_enabled`, `live`, `min_upload_ms`, `refresh_ms`,
   `diff_threshold`, and `server_time`.
 - JPEG limit: 1 MB / 2 megapixels. Default firmware: VGA. Preview is transient.

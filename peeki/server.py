@@ -4,13 +4,23 @@ import hmac
 import json
 import logging
 import secrets
+import struct
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -257,6 +267,49 @@ def create_app(settings=None):
             bytes(data), boot, sequence, request.headers.get("x-captured-at")
         )
 
+    @app.websocket("/api/device/socket")
+    async def camera_socket(websocket: WebSocket):
+        token = websocket.headers.get("authorization", "").removeprefix("Bearer ")
+        boot = websocket.headers.get("x-boot-id", "")
+        if (
+            not settings.device_token
+            or not secrets.compare_digest(token, settings.device_token)
+            or not boot
+            or len(boot) > 80
+            or ":" in boot
+        ):
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+        await websocket.send_json(runtime.device_config())
+        try:
+            while True:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    break
+                packet = message.get("bytes")
+                if packet is not None:
+                    if len(packet) < 12 or len(packet) > 1_000_012:
+                        await websocket.close(code=1009)
+                        break
+                    length, sequence, captured = struct.unpack_from("<III", packet)
+                    if length != len(packet) - 12:
+                        await websocket.close(code=1008)
+                        break
+                    captured_at = (
+                        datetime.fromtimestamp(captured, timezone.utc).isoformat()
+                        if captured > 1700000000
+                        else None
+                    )
+                    await runtime.ingest(packet[12:], boot, sequence, captured_at)
+                else:
+                    await runtime.heartbeat()
+                await websocket.send_json(runtime.device_config())
+        except WebSocketDisconnect:
+            pass
+        except ValueError:
+            await websocket.close(code=1008)
+
     async def latest_frame():
         runtime.live_until = time.monotonic() + 20
         if not runtime.frame or not runtime.camera_enabled:
@@ -294,7 +347,7 @@ def create_app(settings=None):
                         + frame.jpeg
                         + b"\r\n"
                     )
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(0.025)
 
         return StreamingResponse(
             generate(),

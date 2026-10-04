@@ -36,7 +36,7 @@ vision is preserved in [docs/product-vision.md](docs/product-vision.md).
 
 ```text
 ESP32-CAM in powered box
-    │ outbound authenticated HTTPS: JPEG + capture metadata / heartbeat
+    │ authenticated WSS: JPEG + capture metadata / heartbeat
     ▼
 peeki.tech → Cloudflare Tunnel → Peeki server (FastAPI)
     ├── Svelte portal: live view, chat, monitors, memories, device status
@@ -67,6 +67,8 @@ for pixel differencing; never compare compressed JPEG bytes directly.
 - Identify and live view can temporarily request more frequent uploads.
 - Include boot ID, sequence, and synchronized capture time when available.
 - Use validated TLS for uploads. Captive-portal bootstrap is isolated from Peeki credentials.
+- Live frames use a persistent WebSocket, avoiding tunnel buffering and per-frame HTTP
+  round trips. Configuration returns asynchronously; idle heartbeats keep pause/resume working.
 
 ### Server
 
@@ -79,7 +81,7 @@ for pixel differencing; never compare compressed JPEG bytes directly.
 - Start with a 5-second minimum inference interval, 60-second inference refresh,
   and normalized image-difference threshold of 0.035. These are configurable tuning
   defaults, not proven latency or accuracy guarantees.
-- Device refresh defaults to 15 seconds; active preview targets at most ~1.7 FPS
+- Device refresh defaults to 15 seconds; active preview targets ~4 FPS
   before network and TLS overhead. Hardware measurements determine actual throughput.
 - Show errors and frame age; do not disguise a stale image as a live camera.
 

@@ -1,13 +1,11 @@
-/*
- * Peeki: AI-Thinker ESP32-CAM -> outbound HTTPS -> peeki.tech.
- * VGA JPEG capture, 1/8-scale decoded pixel differencing, bounded upload rate,
- * periodic refresh, heartbeat/config polling, and MGuest captive-portal recovery.
- * No cloud model or database credentials live on this device.
- * Board: esp32:esp32:esp32cam, PSRAM enabled. Requires ArduinoJson 7.
+/* Peeki AI-Thinker: persistent authenticated WSS camera upload.
+ * Dependencies: ArduinoJson 7, WebSockets 2.7.2; esp32:esp32:esp32cam.
+ * Live preview targets 250 ms start-to-start; inference is separately server-gated.
  */
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <WebSocketsClient.h>
 #include <ArduinoJson.h>
 #include <esp_camera.h>
 #include <img_converters.h>
@@ -18,18 +16,19 @@
 #include "config.example.h"
 #endif
 
-static const int FLASH_LED = 4;
-static const int STATUS_LED = 33;  // small red LED, active low
-static uint8_t rgb565[80 * 60 * 2];
-static uint8_t baseline[32 * 24];
-static uint8_t thumbnail[32 * 24];
+static const int STATUS_LED = 33;
+static uint8_t rgb565[80 * 60 * 2], baseline[32 * 24], thumbnail[32 * 24];
+static uint8_t *packet = nullptr;
+static const size_t PACKET_SIZE = 256000;
 static bool haveBaseline = false, cameraReady = false, captureEnabled = true;
-static bool live = false, forceRefresh = true;
-static float diffThreshold = 0.035;
+static bool live = false, forceRefresh = true, socketReady = false;
+static float diffThreshold = .035;
 static uint32_t minUploadMs = 1200, refreshMs = 15000;
-static uint32_t sequence = 0, lastUpload = 0, lastHeartbeat = 0, lastCapture = 0;
-static uint32_t lastReconnect = 0, lastPortal = 0, retryAt = 0, failures = 0;
+static uint32_t sequence = 0, lastUpload = 0, lastCapture = 0, lastHeartbeat = 0;
+static uint32_t lastReconnect = 0, lastPortal = 0, disconnectedAt = 0;
 static char bootId[20];
+static String authHeaders, serverHost;
+static WebSocketsClient socket;
 
 bool initCamera() {
   camera_config_t c = {};
@@ -43,90 +42,62 @@ bool initCamera() {
   c.fb_count = psramFound() ? 2 : 1;
   c.fb_location = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
   c.grab_mode = CAMERA_GRAB_LATEST;
-  esp_err_t result = esp_camera_init(&c);
-  Serial.printf("[Camera] %s\n", result == ESP_OK ? "ready: VGA JPEG" : "initialization failed");
-  return result == ESP_OK;
+  bool ready = esp_camera_init(&c) == ESP_OK;
+  Serial.printf("[Camera] %s\n", ready ? "VGA JPEG ready" : "initialization failed");
+  return ready;
 }
 
-void applyConfig(const String &body) {
+void applyConfig(uint8_t *payload, size_t length) {
   JsonDocument doc;
-  if (deserializeJson(doc, body)) return;
+  if (deserializeJson(doc, payload, length)) return;
   bool nextEnabled = doc["camera_enabled"] | captureEnabled;
   if (nextEnabled && !captureEnabled) { haveBaseline = false; forceRefresh = true; }
-  captureEnabled = nextEnabled;
-  live = doc["live"] | false;
-  minUploadMs = constrain(doc["min_upload_ms"] | 1200, 400, 30000);
+  captureEnabled = nextEnabled; live = doc["live"] | false;
+  minUploadMs = constrain(doc["min_upload_ms"] | 1200, 250, 30000);
   refreshMs = constrain(doc["refresh_ms"] | 15000, 5000, 120000);
-  diffThreshold = constrain(doc["diff_threshold"] | 0.035f, 0.005f, 0.5f);
+  diffThreshold = constrain(doc["diff_threshold"] | .035f, .005f, .5f);
   digitalWrite(STATUS_LED, captureEnabled ? LOW : HIGH);
 }
 
-bool requestServer(const char *path, camera_fb_t *frame = nullptr) {
-  if (strlen(PEEKI_CA_CERT) == 0 || String(PEEKI_DEVICE_TOKEN).startsWith("REPLACE")) {
-    Serial.println("[Setup] Configure device token and HTTPS CA roots first");
-    return false;
-  }
-  WiFiClientSecure client;
-  client.setCACert(PEEKI_CA_CERT);
-  client.setTimeout(10);
-  HTTPClient http;
-  http.setConnectTimeout(8000); http.setTimeout(10000);
-  if (!http.begin(client, String(PEEKI_SERVER_URL) + path)) return false;
-  http.addHeader("Authorization", String("Bearer ") + PEEKI_DEVICE_TOKEN);
-  int status;
-  if (frame) {
-    http.addHeader("Content-Type", "image/jpeg");
-    http.addHeader("X-Boot-Id", bootId);
-    http.addHeader("X-Frame-Sequence", String(sequence));
-    time_t now = time(nullptr);
-    if (now > 1700000000) {
-      struct tm tm; gmtime_r(&now, &tm); char iso[30];
-      strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%SZ", &tm);
-      http.addHeader("X-Captured-At", iso);
-    }
-    status = http.POST(frame->buf, frame->len);
-  } else {
-    http.addHeader("Content-Type", "application/json");
-    status = http.POST("{}");
-  }
-  if (status >= 200 && status < 300) applyConfig(http.getString());
-  else Serial.printf("[Server] request failed: %d\n", status);
-  http.end();
-  return status >= 200 && status < 300;
+void socketEvent(WStype_t type, uint8_t *payload, size_t length) {
+  if (type == WStype_CONNECTED) {
+    socketReady = true; forceRefresh = true; haveBaseline = false;
+    Serial.println("[WSS] camera connected");
+  } else if (type == WStype_DISCONNECTED) {
+    if (socketReady) disconnectedAt = millis();
+    socketReady = false;
+    Serial.println("[WSS] reconnecting");
+  } else if (type == WStype_TEXT) applyConfig(payload, length);
 }
 
 bool makeThumbnail(camera_fb_t *fb) {
-  if (fb->width != 640 || fb->height != 480) return false;
-  if (!jpg2rgb565(fb->buf, fb->len, rgb565, JPG_SCALE_8X)) return false;
+  if (fb->width != 640 || fb->height != 480 || !jpg2rgb565(fb->buf, fb->len, rgb565, JPG_SCALE_8X)) return false;
   for (int y = 0; y < 24; y++) for (int x = 0; x < 32; x++) {
     int p = ((y * 60 / 24) * 80 + x * 80 / 32) * 2;
     uint16_t color = (uint16_t(rgb565[p]) << 8) | rgb565[p + 1];
-    int r = ((color >> 11) & 31) * 255 / 31;
-    int g = ((color >> 5) & 63) * 255 / 63;
-    int b = (color & 31) * 255 / 31;
+    int r = ((color >> 11) & 31) * 255 / 31, g = ((color >> 5) & 63) * 255 / 63, b = (color & 31) * 255 / 31;
     thumbnail[y * 32 + x] = (r * 30 + g * 59 + b * 11) / 100;
   }
   return true;
 }
 
 float changedFraction() {
-  if (!haveBaseline) return 1.0;
+  if (!haveBaseline) return 1;
   uint32_t delta = 0;
   for (size_t i = 0; i < sizeof(thumbnail); i++) delta += abs(int(thumbnail[i]) - int(baseline[i]));
   return float(delta) / (sizeof(thumbnail) * 255.0f);
 }
 
 void portalLogin() {
-  if (strlen(PEEKI_PORTAL_BODY) == 0) return;
+  if (!strlen(PEEKI_PORTAL_BODY)) return;
   lastPortal = millis();
   WiFiClientSecure portal;
-  // Match the supplied MGuest bootstrap only. No Peeki credentials use this connection.
+  // Only the supplied captive-portal bootstrap; Peeki uploads always validate TLS.
   portal.setInsecure();
   HTTPClient http; http.setConnectTimeout(8000); http.setTimeout(8000);
   if (!http.begin(portal, String("https://") + PEEKI_PORTAL_HOST + PEEKI_PORTAL_PATH)) return;
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
-  int status = http.POST(PEEKI_PORTAL_BODY);
-  Serial.printf("[WiFi] captive portal status: %d\n", status);
+  Serial.printf("[WiFi] captive portal status: %d\n", http.POST(PEEKI_PORTAL_BODY));
   http.end();
 }
 
@@ -136,62 +107,62 @@ void connectWifi() {
   WiFi.begin(PEEKI_WIFI_SSID, PEEKI_WIFI_PASSWORD);
   uint32_t start = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) delay(100);
-  if (WiFi.status() != WL_CONNECTED) { Serial.println("[WiFi] waiting for network"); return; }
+  if (WiFi.status() != WL_CONNECTED) return;
   Serial.printf("[WiFi] connected, RSSI %d\n", WiFi.RSSI());
-  portalLogin();
-  configTime(0, 0, "pool.ntp.org", "time.google.com");
+  portalLogin(); configTime(0, 0, "pool.ntp.org", "time.google.com");
 }
 
 void setup() {
   Serial.begin(115200); delay(500);
-  pinMode(FLASH_LED, OUTPUT); digitalWrite(FLASH_LED, LOW);
+  pinMode(4, OUTPUT); digitalWrite(4, LOW);
   pinMode(STATUS_LED, OUTPUT); digitalWrite(STATUS_LED, HIGH);
   snprintf(bootId, sizeof(bootId), "%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
-  cameraReady = initCamera();
-  connectWifi();
+  packet = (uint8_t *)ps_malloc(PACKET_SIZE);
+  cameraReady = initCamera(); connectWifi();
+  serverHost = String(PEEKI_SERVER_URL).substring(8);
+  int slash = serverHost.indexOf('/'); if (slash >= 0) serverHost = serverHost.substring(0, slash);
+  authHeaders = String("Authorization: Bearer ") + PEEKI_DEVICE_TOKEN + "\r\nX-Boot-Id: " + bootId;
+  socket.beginSslWithCA(serverHost.c_str(), 443, "/api/device/socket", PEEKI_CA_CERT, "");
+  socket.setExtraHeaders(authHeaders.c_str()); socket.onEvent(socketEvent);
+  socket.setReconnectInterval(3000); socket.enableHeartbeat(15000, 5000, 2);
 }
 
 void loop() {
   uint32_t now = millis();
   if (WiFi.status() != WL_CONNECTED) {
-    digitalWrite(STATUS_LED, HIGH);
     if (now - lastReconnect > 15000) connectWifi();
-    delay(50); return;
+    delay(5); return;
   }
-  if (int32_t(now - retryAt) < 0) { delay(20); return; }
-  if (now - lastHeartbeat >= 5000) {
-    lastHeartbeat = now;
-    if (!requestServer("/api/device/heartbeat")) {
-      failures++; retryAt = millis() + min(uint32_t(30000), uint32_t(1000 << min(failures, uint32_t(5))));
-      if (failures >= 3 && now - lastPortal > 60000) portalLogin();
-      return;
-    }
-    failures = 0;
+  socket.loop();
+  if (!socketReady) {
+    if (now - disconnectedAt > 60000 && now - lastPortal > 60000) portalLogin();
+    delay(5); return;
+  }
+  // Text heartbeat/config polling continues while the camera is idle or disabled.
+  if (now - lastHeartbeat >= 2000 && now - lastUpload >= 2000) {
+    socket.sendTXT("heartbeat"); lastHeartbeat = now;
   }
   if (!captureEnabled) {
     if (cameraReady) { esp_camera_deinit(); cameraReady = false; }
-    digitalWrite(STATUS_LED, HIGH);
-    delay(50); return;
+    delay(5); return;
   }
-  if (!cameraReady) {
-    esp_camera_deinit(); cameraReady = initCamera(); delay(1000); return;
-  }
-  if (now - lastCapture < 250 || now - lastUpload < minUploadMs) { delay(5); return; }
+  if (!cameraReady) { cameraReady = initCamera(); delay(200); return; }
+  if (!packet || now - lastCapture < (live ? 250 : minUploadMs)) { delay(1); return; }
   lastCapture = now;
   camera_fb_t *fb = esp_camera_fb_get();
-  if (!fb) { delay(50); return; }
-  sequence++;
-  bool thumbOk = makeThumbnail(fb);
-  float delta = thumbOk ? changedFraction() : 1.0;
-  bool upload = live || forceRefresh || !haveBaseline || delta >= diffThreshold || now - lastUpload >= refreshMs;
-  if (upload) {
-    if (requestServer("/api/device/frames", fb)) {
-      if (thumbOk) { memcpy(baseline, thumbnail, sizeof(baseline)); haveBaseline = true; }
-      lastUpload = millis(); forceRefresh = false; failures = 0;
-      Serial.printf("[Frame] %lu, %u bytes, delta %.3f\n", (unsigned long)sequence, (unsigned)fb->len, delta);
-    } else {
-      failures++; forceRefresh = true;
-      retryAt = millis() + min(uint32_t(30000), uint32_t(1000 << min(failures, uint32_t(5))));
+  if (!fb) return;
+  bool thumbOk = !live && makeThumbnail(fb);
+  float delta = live ? 0 : thumbOk ? changedFraction() : 1;
+  if (live || forceRefresh || !haveBaseline || delta >= diffThreshold || now - lastUpload >= refreshMs) {
+    if (fb->len + 12 <= PACKET_SIZE) {
+      uint32_t prefix[3] = {uint32_t(fb->len), ++sequence, uint32_t(time(nullptr))};
+      memcpy(packet, prefix, 12); memcpy(packet + 12, fb->buf, fb->len);
+      if (socket.sendBIN(packet, fb->len + 12)) {
+        lastUpload = millis(); forceRefresh = false;
+        if (thumbOk) { memcpy(baseline, thumbnail, sizeof(baseline)); haveBaseline = true; }
+        else haveBaseline = false;
+        if (sequence % 16 == 0) Serial.printf("[Frame] %lu, %u bytes, send %lu ms\n", (unsigned long)sequence, (unsigned)fb->len, (unsigned long)(millis() - now));
+      }
     }
   }
   esp_camera_fb_return(fb);

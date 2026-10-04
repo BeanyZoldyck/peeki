@@ -10,6 +10,7 @@ dependencies = [
     "python-dotenv>=1.2.4",
     "relaymessenger>=0.1.0",
     "uvicorn>=0.34.0",
+    "websockets>=14.0",
 ]
 
 [dependency-groups]

@@ -115,7 +115,7 @@ class Runtime:
         return {
             "camera_enabled": self.camera_enabled,
             "live": time.monotonic() < self.live_until,
-            "min_upload_ms": 600 if time.monotonic() < self.live_until else 1200,
+            "min_upload_ms": 250 if time.monotonic() < self.live_until else 1200,
             "refresh_ms": 15000,
             "diff_threshold": self.settings.diff_threshold,
             "server_time": utcnow().isoformat(),
