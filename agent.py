@@ -9,12 +9,14 @@ import contextlib
 import json
 import logging
 import os
+from dataclasses import replace
 
 import httpx
 from relaymessenger import Relay
 from relaymessenger.websocket import run_websocket
 
 from peeki.brain import respond
+from peeki.calls import SilentCall
 from peeki.config import ROOT, Settings
 from peeki.vision import Grok
 
@@ -26,6 +28,7 @@ class PeekiAgent:
         self.settings = Settings()
         self.relay = Relay(os.environ["RELAY_AGENT_TOKEN"])
         self.grok = Grok(self.settings)
+        self.call_grok = Grok(replace(self.settings, model=self.settings.call_model))
         self.server = httpx.AsyncClient(
             base_url=os.getenv("PEEKI_SERVER_URL", "http://127.0.0.1:8000"),
             headers={"Authorization": f"Bearer {self.settings.agent_token}"},
@@ -33,6 +36,10 @@ class PeekiAgent:
         )
         self.handle = "peeki"
         self.owner = {}
+        self.calls = {}
+        self.call_tasks = {}
+        self.call_revisions = {}
+        self.turn_lock = asyncio.Lock()
 
     async def api(self, method, path, **kwargs):
         response = await self.server.request(method, path, **kwargs)
@@ -48,13 +55,65 @@ class PeekiAgent:
         # Callback returns only after a unique event is committed in Neon.
         # Grok and Relay sends happen in work(), never in the ACK path.
         await self.api("POST", "/internal/relay/events", json=event)
+        if event.get("event_type", "").startswith("call."):
+            await self.handle_call_event(event)
+
+    async def handle_call_event(self, event):
+        call = event.get("data", {}).get("call", {})
+        call_id = call.get("id")
+        if not call_id:
+            return
+        revision = call.get("revision", 0)
+        if revision <= self.call_revisions.get(call_id, -1):
+            return
+        self.call_revisions[call_id] = revision
+        if call.get("status") not in ("ringing", "in-progress"):
+            if call_id in self.calls:
+                self.calls[call_id].done.set()
+            if call_id in self.call_tasks:
+                self.call_tasks[call_id].cancel()
+            return
+        if call.get("status") != "ringing" or call_id in self.call_tasks:
+            return
+        if (
+            call.get("chat_id") != self.owner.get("chat_id")
+            or not self.settings.elevenlabs_key
+            or self.call_tasks
+        ):
+            # Do not disclose a private device to another chat or join twice.
+            await self.relay.calls.end(call_id)
+            return
+        session = SilentCall(self, call_id, call["chat_id"])
+        self.calls[call_id] = session
+
+        async def run_call():
+            try:
+                await session.run()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("Call failed (%s)", type(exc).__name__)
+            finally:
+                self.calls.pop(call_id, None)
+                self.call_tasks.pop(call_id, None)
+                with contextlib.suppress(Exception):
+                    await self.relay.calls.end(call_id)
+
+        self.call_tasks[call_id] = asyncio.create_task(run_call())
 
     async def on_full_sync(self, context):
         # Do not falsely acknowledge a canonical sync we have not rebuilt.
         log.error("Relay requested full sync; automatic full-sync recovery is not implemented")
         raise RuntimeError("Relay full sync requires canonical chat recovery")
 
-    async def answer(self, chat_id, request_id, text, context=None):
+    async def answer(self, chat_id, request_id, text, context=None, grok=None):
+        # Calls and text share history; serialize turns to preserve follow-ups.
+        if not hasattr(self, "turn_lock"):
+            self.turn_lock = asyncio.Lock()
+        async with self.turn_lock:
+            return await self._answer(chat_id, request_id, text, context, grok)
+
+    async def _answer(self, chat_id, request_id, text, context=None, grok=None):
         state = await self.api(
             "GET", "/internal/history", params={"chat_id": chat_id, "request_id": request_id}
         )
@@ -85,7 +144,7 @@ class PeekiAgent:
             return result
 
         reply = await respond(
-            self.grok, execute, state["history"], text, state["timezone"], context
+            grok or self.grok, execute, state["history"], text, state["timezone"], context
         )
         await self.api(
             "POST",
@@ -224,6 +283,11 @@ class PeekiAgent:
             self.owner = {"handle": owner_handle, "chat_id": sent["chat_id"]}
             owner_file.write_text(json.dumps(self.owner))
         log.info("Peeki online as @%s", self.handle)
+        log.info(
+            "Relay calls available: %s; silent speech recognition configured: %s",
+            me.get("calls_enabled", False),
+            bool(self.settings.elevenlabs_key),
+        )
         worker = asyncio.create_task(self.work())
         try:
             await run_websocket(
@@ -233,11 +297,16 @@ class PeekiAgent:
                 on_full_sync=self.on_full_sync,
             )
         finally:
+            call_tasks = list(self.call_tasks.values())
+            for task in call_tasks:
+                task.cancel()
+            await asyncio.gather(*call_tasks, return_exceptions=True)
             worker.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await worker
             await self.server.aclose()
             await self.grok.close()
+            await self.call_grok.close()
 
 
 if __name__ == "__main__":

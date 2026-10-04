@@ -1,0 +1,238 @@
+"""Silent Relay calls: ElevenLabs STT, shared Grok tools, live camera + captions.
+
+No TTS provider, voice ID, generated avatar, or recorded audio/video. Only final
+speech transcripts enter the same text conversation as Relay messages.
+"""
+
+import asyncio
+import base64
+import contextlib
+import io
+import json
+import logging
+import textwrap
+from uuid import uuid4
+
+import httpx
+import websockets
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+log = logging.getLogger("peeki.calls")
+WIDTH, HEIGHT = 640, 640
+STT_URL = (
+    "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
+    "?model_id=scribe_v2_realtime&audio_format=pcm_16000"
+    "&commit_strategy=vad&vad_silence_threshold_secs=0.8"
+    "&include_timestamps=false"
+)
+
+
+def render_video(jpeg, caption, heard=""):
+    """Camera keeps its aspect ratio; captions occupy a separate footer."""
+    canvas = Image.new("RGB", (WIDTH, HEIGHT), "#211e1b")
+    if jpeg:
+        with Image.open(io.BytesIO(jpeg)) as image:
+            image = ImageOps.contain(image.convert("RGB"), (WIDTH, 480))
+            canvas.paste(image, ((WIDTH - image.width) // 2, (480 - image.height) // 2))
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.truetype("DejaVuSans.ttf", 18)
+    if not jpeg:
+        draw.text(
+            (20, 215),
+            "Camera paused, offline, or waiting for a fresh frame",
+            font=font,
+            fill="#fef0ca",
+        )
+    draw.rectangle((0, 480, WIDTH, HEIGHT), fill="#faf8f5")
+    draw.text((16, 490), "PEEKI  /  SILENT CALL", font=font, fill="#96704f")
+    # Full text also arrives in Relay chat; the video has bounded captions.
+    lines = textwrap.wrap(caption, width=57)[:4]
+    for index, line in enumerate(lines):
+        draw.text((16, 518 + index * 24), line, font=font, fill="#392f29")
+    if heard and not caption:
+        draw.text((16, 518), textwrap.shorten(heard, width=57), font=font, fill="#6c625b")
+    return canvas.tobytes()
+
+
+class SilentCall:
+    def __init__(self, agent, call_id, chat_id):
+        self.agent, self.call_id, self.chat_id = agent, call_id, chat_id
+        self.done = asyncio.Event()
+        self.audio = asyncio.Queue(maxsize=100)
+        self.turns = asyncio.Queue(maxsize=8)
+        self.caption = ""
+        self.heard = ""
+        self.failure = None
+
+    def receive_audio(self, frame):
+        if self.done.is_set():
+            return
+        if frame.sample_rate != 16000 or frame.channel_count != 1:
+            self.failure = RuntimeError("Unexpected call audio format")
+            self.done.set()
+            return
+        try:
+            # Explicit little-endian PCM16, not a native-endian assumption.
+            self.audio.put_nowait(frame.samples.astype("<i2", copy=False).tobytes())
+        except asyncio.QueueFull:
+            # Dropping audio could change a physical-action instruction.
+            self.failure = RuntimeError("Call audio queue overflow")
+            self.done.set()
+
+    async def send_audio(self, socket):
+        while True:
+            chunk = await self.audio.get()
+            await socket.send(
+                json.dumps(
+                    {
+                        "message_type": "input_audio_chunk",
+                        "audio_base_64": base64.b64encode(chunk).decode(),
+                        "sample_rate": 16000,
+                        "commit": False,
+                    }
+                )
+            )
+
+    async def read_transcripts(self, socket):
+        async for raw in socket:
+            event = json.loads(raw)
+            kind = event.get("message_type", "")
+            if kind == "committed_transcript":
+                text = event.get("text", "").strip()
+                if text:
+                    self.heard = text
+                    self.caption = ""
+                    self.turns.put_nowait((f"call-{self.call_id}-{uuid4()}", text))
+            elif kind in ("session_started", "partial_transcript", "warning"):
+                continue
+            elif event.get("error"):
+                # Do not log provider bodies (which can contain user data).
+                raise RuntimeError(f"Speech recognition failed: {kind}")
+        raise RuntimeError("Speech recognition disconnected")
+
+    async def answer_turns(self):
+        while True:
+            request_id, text = await self.turns.get()
+            # Retries reuse the stored reply and tool request IDs. Never reflash
+            # or recreate a watch just because a Relay send was uncertain.
+            for attempt in range(3):
+                try:
+                    reply = await self.agent.answer(
+                        self.chat_id,
+                        request_id,
+                        text,
+                        context={
+                            "channel": "silent_relay_call",
+                            "call_id": self.call_id,
+                            "instructions": "Reply briefly in text. You have no speaking voice. Replies are captioned on the ESP32 video and sent to Relay chat.",
+                        },
+                        grok=self.agent.call_grok,
+                    )
+                    if self.done.is_set():
+                        return
+                    self.caption = reply
+                    await self.agent.relay.chats.messages.send(
+                        self.chat_id,
+                        {
+                            "message": {
+                                "parts": [{"type": "text", "value": reply}],
+                                "idempotency_key": f"reply-{request_id}",
+                            },
+                        },
+                    )
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(1 + attempt)
+
+    async def send_video(self, source):
+        from relaymessenger.calls import RelayVideoFrame
+
+        while True:
+            jpeg = None
+            try:
+                response = await self.agent.server.get("/internal/camera/call.jpg", timeout=2)
+                if response.status_code == 200:
+                    jpeg = response.content
+                elif response.status_code != 404:
+                    response.raise_for_status()
+            except httpx.RequestError:
+                pass
+            # Rendering also replaces the previous live image immediately when
+            # the server says paused/stale; no frozen image labelled as live.
+            source.capture_frame(
+                RelayVideoFrame(
+                    WIDTH, HEIGHT, "rgb24", render_video(jpeg, self.caption, self.heard)
+                )
+            )
+            await asyncio.sleep(0.25)
+
+    async def run(self):
+        import os
+
+        from relaymessenger.calls import (
+            LocalVideoTrack,
+            RelayCallTransport,
+            RelayInboundAudioFormat,
+            VideoSource,
+        )
+
+        transport = RelayCallTransport(
+            api_key=os.environ["RELAY_AGENT_TOKEN"],
+            call_id=self.call_id,
+            base_url=self.agent.relay.base_url,
+            inbound_audio=RelayInboundAudioFormat(sample_rate=16000, channel_count=1),
+        )
+        transport.on("audio", self.receive_audio)
+        transport.on("ended", lambda *_: self.done.set())
+        source = VideoSource(WIDTH, HEIGHT)
+        tasks = []
+        try:
+            await transport.publish_track(
+                LocalVideoTrack.create_video_track("peeki-camera", source)
+            )
+            transport.set_muted(True)
+            # The join deadline is shorter than Relay's 32-second ring timeout.
+            async with websockets.connect(
+                STT_URL,
+                additional_headers={"xi-api-key": self.agent.settings.elevenlabs_key},
+                open_timeout=10,
+            ) as socket:
+                await asyncio.wait_for(transport.connect(), timeout=20)
+                log.info("Silent call connected: %s", self.call_id)
+                self.turns.put_nowait(
+                    (
+                        f"call-{self.call_id}-greeting",
+                        "The owner just joined this silent Relay call. Greet them briefly, "
+                        "explaining that you can hear them, but have no voice: replies appear "
+                        "as captions and Relay chat text. The video shows your ESP32 camera "
+                        "only if enabled and fresh. Do not run any tools for this greeting.",
+                    )
+                )
+                tasks = [
+                    asyncio.create_task(coro)
+                    for coro in (
+                        self.send_audio(socket),
+                        self.read_transcripts(socket),
+                        self.answer_turns(),
+                        self.send_video(source),
+                        self.done.wait(),
+                    )
+                ]
+                finished, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in finished:
+                    task.result()
+                if self.failure:
+                    raise self.failure
+        finally:
+            self.done.set()
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            transport.close()
+            log.info("Silent call closed: %s", self.call_id)

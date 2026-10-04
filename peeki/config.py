@@ -15,6 +15,8 @@ class Settings:
     xai_key: str = field(default_factory=lambda: os.getenv("XAI_API_KEY", ""))
     model: str = field(default_factory=lambda: os.getenv("XAI_MODEL", "grok-4.7"))
     vision_model: str = field(default_factory=lambda: os.getenv("XAI_VISION_MODEL", "grok-4.7"))
+    call_model: str = "grok-4.20-0309-non-reasoning"
+    elevenlabs_key: str = field(default_factory=lambda: os.getenv("ELEVEN_LABS_API_KEY", ""))
     portal_password: str = field(default_factory=lambda: os.getenv("PEEKI_PORTAL_PASSWORD", ""))
     device_token: str = field(default_factory=lambda: os.getenv("PEEKI_DEVICE_TOKEN", ""))
     agent_token: str = field(default_factory=lambda: os.getenv("PEEKI_AGENT_TOKEN", ""))

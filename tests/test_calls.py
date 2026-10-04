@@ -1,0 +1,143 @@
+import asyncio
+import io
+import json
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import numpy as np
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from agent import PeekiAgent
+from peeki.calls import HEIGHT, WIDTH, SilentCall, render_video
+from peeki.config import Settings
+from peeki.db import utcnow
+from peeki.server import create_app
+from peeki.vision import Frame, decode_jpeg
+
+
+def test_video_preserves_camera_proportions_and_replaces_missing_feed():
+    buffer = io.BytesIO()
+    Image.new("RGB", (320, 240), "red").save(buffer, "JPEG")
+    image = Image.frombytes("RGB", (WIDTH, HEIGHT), render_video(buffer.getvalue(), "A reply"))
+    assert image.getpixel((320, 240))[0] > 240
+    assert image.getpixel((320, 630)) == (250, 248, 245)
+    offline = Image.frombytes("RGB", (WIDTH, HEIGHT), render_video(None, "A reply"))
+    assert offline.getpixel((320, 240)) != image.getpixel((320, 240))
+
+
+def test_call_frame_requires_auth_and_never_returns_paused_or_stale_images():
+    settings = Settings(database_url="", xai_key="", agent_token="call-test")
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert client.get("/internal/camera/call.jpg").status_code == 401
+        buffer = io.BytesIO()
+        Image.new("RGB", (320, 240), "red").save(buffer, "JPEG")
+        jpeg = buffer.getvalue()
+        thumbnail, width, height = decode_jpeg(jpeg)
+        now = utcnow()
+        app.state.runtime.frame = Frame(jpeg, "test", now, now, thumbnail, width, height)
+        headers = {"Authorization": "Bearer call-test"}
+        assert client.get("/internal/camera/call.jpg", headers=headers).content == jpeg
+        app.state.runtime.camera_enabled = False
+        assert client.get("/internal/camera/call.jpg", headers=headers).status_code == 404
+        app.state.runtime.camera_enabled = True
+        app.state.runtime.frame.received_at = now - timedelta(seconds=4)
+        assert client.get("/internal/camera/call.jpg", headers=headers).status_code == 404
+
+
+def fake_agent():
+    agent = PeekiAgent.__new__(PeekiAgent)
+    agent.settings = SimpleNamespace(elevenlabs_key="test-stt")
+    agent.owner = {"chat_id": "owner"}
+    agent.calls, agent.call_tasks, agent.call_revisions = {}, {}, {}
+    agent.relay = SimpleNamespace(calls=SimpleNamespace(end=AsyncMock()))
+    return agent
+
+
+async def test_calls_are_owner_only_deduplicated_and_canceled_on_hangup(monkeypatch):
+    agent = fake_agent()
+    started = asyncio.Event()
+
+    async def run(session):
+        started.set()
+        await session.done.wait()
+
+    monkeypatch.setattr(SilentCall, "run", run)
+    event = {
+        "event_type": "call.created",
+        "data": {
+            "call": {
+                "id": "one",
+                "chat_id": "stranger",
+                "revision": 1,
+                "status": "ringing",
+            }
+        },
+    }
+    await agent.handle_call_event(event)
+    agent.relay.calls.end.assert_awaited_once_with("one")
+    assert not agent.call_tasks
+    event["data"]["call"].update(id="two", chat_id="owner")
+    await agent.handle_call_event(event)
+    await started.wait()
+    task = agent.call_tasks["two"]
+    await agent.handle_call_event(event)
+    assert agent.call_tasks["two"] is task
+    event["data"]["call"].update(revision=2, status="completed")
+    await agent.handle_call_event(event)
+    await asyncio.gather(task, return_exceptions=True)
+    assert not agent.call_tasks
+    assert not agent.calls
+
+
+async def test_only_committed_speech_triggers_turns_and_no_tts_is_used():
+    session = SilentCall(SimpleNamespace(), "test", "owner")
+    keep_open = asyncio.Event()
+
+    async def socket():
+        yield json.dumps({"message_type": "partial_transcript", "text": "flash"})
+        yield json.dumps({"message_type": "committed_transcript", "text": "flash your light"})
+        await keep_open.wait()
+
+    task = asyncio.create_task(session.read_transcripts(socket()))
+    request_id, text = await session.turns.get()
+    assert request_id.startswith("call-test-")
+    assert text == "flash your light"
+    assert session.turns.empty()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_call_turn_reuses_shared_brain_and_idempotent_send_after_failure():
+    reply = "The camera is paused."
+    send = AsyncMock(side_effect=[RuntimeError("uncertain send"), {}])
+    agent = SimpleNamespace(
+        answer=AsyncMock(return_value=reply),
+        call_grok=object(),
+        relay=SimpleNamespace(chats=SimpleNamespace(messages=SimpleNamespace(send=send))),
+    )
+    session = SilentCall(agent, "test", "owner")
+    session.turns.put_nowait(("stable-turn-id", "Is your camera paused?"))
+    task = asyncio.create_task(session.answer_turns())
+    async with asyncio.timeout(5):
+        while send.await_count < 2:
+            await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert session.caption == reply
+    assert agent.answer.call_args.kwargs["grok"] is agent.call_grok
+    assert agent.answer.call_args.args[1] == "stable-turn-id"
+    assert send.call_args_list[0] == send.call_args_list[1]
+
+
+def test_audio_backpressure_ends_call_instead_of_altering_commands():
+    session = SilentCall(SimpleNamespace(), "test", "owner")
+    frame = SimpleNamespace(
+        sample_rate=16000, channel_count=1, samples=np.zeros(320, dtype=np.int16)
+    )
+    for _ in range(101):
+        session.receive_audio(frame)
+    assert session.done.is_set()
+    assert isinstance(session.failure, RuntimeError)

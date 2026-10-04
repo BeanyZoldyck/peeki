@@ -44,6 +44,28 @@ uv run agent.py
 starting the new one. The existing `owner.json` pairs the owner's Relay chat.
 Other chats cannot access this single-owner camera's memories.
 
+### Silent Relay calls
+
+Call `@peeki` in Relay from the paired owner chat. Peeki **has no speaking voice**.
+ElevenLabs Scribe transcribes your microphone; `grok-4.20-0309-non-reasoning`
+uses the same server tools and conversation history as text. Replies appear in
+Relay chat and as captions below the live ESP32 camera track (about 4 FPS).
+You can ask about memories, create/pause watches, Identify, save/forget text,
+pause/resume the camera, or request a torch pulse just as in text chat.
+
+Set `ELEVEN_LABS_API_KEY` in `.env` and restart the **one** agent process.
+The running local deployment is supervised by `peeki-agent.service`; use
+`systemctl --user restart peeki-agent` rather than launching a second consumer.
+No ElevenLabs voice ID or TTS model is configured or called. A paused or stale
+camera shows a placeholder instead of an old image. Calls do not turn the camera
+on automatically; say "resume your camera" if desired. Your own phone camera is
+not inspected. Only one owner call is accepted at a time; other chats are declined.
+Peeki does not save audio/video recordings. Final transcripts and replies are
+stored as conversation text; ElevenLabs processes the audio under its own
+retention policy. Transcript processing is serial, and uncertain sends reuse
+the same reply/tool request IDs. In-memory pending speech is canceled on hangup,
+not replayed after restart. Actions already completed cannot be undone by hanging up.
+
 For frontend development, run `npm run dev` in `frontend/`. Vite proxies `/api`
 and `/media` to port 8000. The production build requires no separate Node server.
 
@@ -150,11 +172,12 @@ faster uploads without forcing inference on every frame.
 | `peeki/vision.py` | JPEG validation, differencing, Grok visual analysis |
 | `peeki/db.py`, `migrations/` | Neon persistence and durable leased jobs |
 | `agent.py` | One Relay consumer; server tools, replies and proactive alerts |
+| `peeki/calls.py` | Silent Relay calls: speech recognition, shared tools, camera and captions |
 | `frontend/` | Responsive Svelte portal |
 | `loops/` | Supplied listening/talking loops; served via `/media/` |
 
 Only descriptive text is retained in this release. “Save that” pins a text memory.
-No raw clips/images are stored. Calls, image retention and embeddings are deferred.
+No raw clips/images are stored. Image retention and embeddings are deferred.
 Normal Relay event replay is durable; a Relay full-sync request currently stops with
 an explicit error rather than acknowledging an incomplete recovery.
 

@@ -345,10 +345,12 @@ def create_app(settings=None):
             with contextlib.suppress(asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
                 await sender
 
-    async def latest_frame():
+    async def latest_frame(max_age=None):
         runtime.live_until = time.monotonic() + 20
         if not runtime.frame or not runtime.camera_enabled:
             raise HTTPException(404, "Waiting for a camera frame")
+        if max_age is not None and (utcnow() - runtime.frame.received_at).total_seconds() > max_age:
+            raise HTTPException(404, "Camera frame is stale")
         return Response(
             runtime.frame.jpeg,
             media_type="image/jpeg",
@@ -365,6 +367,11 @@ def create_app(settings=None):
     @app.get("/internal/camera/latest.jpg", dependencies=[Depends(agent)])
     async def agent_frame():
         return await latest_frame()
+
+    @app.get("/internal/camera/call.jpg", dependencies=[Depends(agent)])
+    async def call_frame():
+        # Never pass a paused or disconnected camera's old image off as live.
+        return await latest_frame(max_age=3)
 
     @app.get("/api/camera/stream", dependencies=[Depends(owner)])
     async def stream(request: Request):

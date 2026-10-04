@@ -8,7 +8,7 @@ dependencies = [
     "httpx>=0.28.1",
     "pillow>=11.0.0",
     "python-dotenv>=1.2.4",
-    "relaymessenger>=0.1.0",
+    "relaymessenger[calls]>=0.1.0",
     "uvicorn>=0.34.0",
     "websockets>=14.0",
 ]
