@@ -194,7 +194,6 @@ class SilentCall:
             await transport.publish_track(
                 LocalVideoTrack.create_video_track("peeki-camera", source)
             )
-            transport.set_muted(True)
             # The join deadline is shorter than Relay's 32-second ring timeout.
             async with websockets.connect(
                 STT_URL,
@@ -202,6 +201,9 @@ class SilentCall:
                 open_timeout=10,
             ) as socket:
                 await asyncio.wait_for(transport.connect(), timeout=20)
+                # Mute is a room-state message, so it requires a joined room.
+                # No audio is ever written, including during connection.
+                transport.set_muted(True)
                 log.info("Silent call connected: %s", self.call_id)
                 self.turns.put_nowait(
                     (

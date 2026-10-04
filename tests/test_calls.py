@@ -141,3 +141,62 @@ def test_audio_backpressure_ends_call_instead_of_altering_commands():
         session.receive_audio(frame)
     assert session.done.is_set()
     assert isinstance(session.failure, RuntimeError)
+
+
+async def test_call_startup_joins_before_muting_and_cleans_up(monkeypatch):
+    import relaymessenger.calls
+
+    import peeki.calls
+
+    sequence = []
+
+    class Transport:
+        def __init__(self, **kwargs):
+            self.connected = False
+
+        def on(self, *args):
+            pass
+
+        async def publish_track(self, track):
+            sequence.append("publish")
+
+        async def connect(self):
+            self.connected = True
+            sequence.append("connect")
+
+        def set_muted(self, muted):
+            assert self.connected, "Mute cannot be sent before the room connects"
+            assert muted is True
+            sequence.append("mute")
+
+        def close(self):
+            sequence.append("close")
+
+    class SocketContext:
+        async def __aenter__(self):
+            sequence.append("stt-open")
+            return object()
+
+        async def __aexit__(self, *args):
+            sequence.append("stt-close")
+
+    async def wait(session, *args):
+        await asyncio.Event().wait()
+
+    async def end(session, source):
+        session.done.set()
+
+    monkeypatch.setenv("RELAY_AGENT_TOKEN", "test-not-a-secret")
+    monkeypatch.setattr(relaymessenger.calls, "RelayCallTransport", Transport)
+    monkeypatch.setattr(peeki.calls.websockets, "connect", lambda *args, **kwargs: SocketContext())
+    for name in ("send_audio", "read_transcripts", "answer_turns"):
+        monkeypatch.setattr(SilentCall, name, wait)
+    monkeypatch.setattr(SilentCall, "send_video", end)
+    agent = SimpleNamespace(
+        relay=SimpleNamespace(base_url="https://api.relayapp.im"),
+        settings=SimpleNamespace(elevenlabs_key="test-not-a-secret"),
+    )
+    session = SilentCall(agent, "test-call", "owner")
+    await session.run()
+    assert sequence == ["publish", "stt-open", "connect", "mute", "stt-close", "close"]
+    assert session.done.is_set()
