@@ -1,5 +1,11 @@
 # Peeki — Neon Integration Plan
 
+> **Historical proposal.** The current text-log MVP is specified in [PRD.md](PRD.md),
+> implemented in `peeki/db.py` and `migrations/`, and configured through [README.md](README.md).
+> Do not execute the example schema below: its partitioned observation primary key and
+> Relay-event deduplication conflict target need changes. The implementation uses ordinary
+> unpartitioned tables, unique job keys, and no permanent media storage for this release.
+
 How Peeki uses Neon to satisfy the backend requirements in `PRD.md` (§4, §7, §8,
 §19, §20): **persistent memory, an event/audit log, and optional blob storage**.
 Neon is Peeki's **long-term brain** — the durable state that survives process

@@ -1,5 +1,10 @@
 # Peeki — Relay Integration Plan
 
+> **Historical proposal.** [PRD.md](PRD.md) is the current implementation contract.
+> `agent.py` now uses server-backed tools and a durable inbox/outbox. Identify reads the
+> physical camera by default. Voice/video calls and phone-photo uploads are deferred.
+> See [README.md](README.md) for the current startup/configuration steps.
+
 How Peeki uses Relay to satisfy the communication requirements in `PRD.md`.
 Relay is the **communication layer only** (§4, §17, §18): the phone-side surface
 where a person texts and calls Peeki. Perception (camera + VLM), memory (Neon),

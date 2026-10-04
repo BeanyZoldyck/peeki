@@ -1,0 +1,168 @@
+# Peeki ♡
+
+A Wi-Fi camera bear with a visual memory. **ESP32 → server → Grok → Neon → Relay.**
+The Svelte portal and API share **peeki.tech**. [PRD.md](PRD.md) is the current scope.
+
+## Run locally
+
+Requires Python 3.13+, uv, Node 22+, and a Neon Postgres database.
+
+```sh
+uv sync
+uv run scripts/configure.py
+```
+
+This generates three independent access credentials in gitignored `.env.local`.
+Open that file locally to see the portal password or replace it with your own.
+Add the pooled Neon connection string as `NEON_DATABASE_URL` there. Keep the
+existing `XAI_API_KEY` and `RELAY_AGENT_TOKEN` in `.env`. See `.env.example`.
+
+```sh
+cd frontend
+npm install
+npm run build
+```
+
+From the repository root:
+
+```sh
+uv run uvicorn peeki.server:app --host 127.0.0.1 --port 8000
+```
+
+Open **http://127.0.0.1:8000** and unlock using `PEEKI_PORTAL_PASSWORD`.
+The portal starts without Neon and shows connection setup; data features require
+the database. Ordered migrations apply transactionally at server startup. Restart
+after editing `.env.local` (the retry loop reconnects using the loaded configuration).
+
+In another terminal, after the server and Neon are ready:
+
+```sh
+uv run agent.py
+```
+
+**Run exactly one Relay bot process.** Stop the older `agent.py` instance before
+starting the new one. The existing `owner.json` pairs the owner's Relay chat.
+Other chats cannot access this single-owner camera's memories.
+
+For frontend development, run `npm run dev` in `frontend/`. Vite proxies `/api`
+and `/media` to port 8000. The production build requires no separate Node server.
+
+## Connect peeki.tech — recommended deployment
+
+The simplest setup is **Cloudflare DNS + a named Cloudflare Tunnel** to the same
+local server. No inbound router ports or ESP32-to-laptop LAN connectivity is needed.
+
+1. Add `peeki.tech` to your Cloudflare account. At the domain registrar, use the
+   two nameservers Cloudflare assigns. Preserve any existing DNS records you need.
+2. Install `cloudflared` using Cloudflare's package/download instructions.
+3. Authenticate and create a persistent tunnel:
+
+   ```sh
+   cloudflared tunnel login
+   cloudflared tunnel create peeki
+   cloudflared tunnel route dns peeki peeki.tech
+   cloudflared tunnel route dns peeki www.peeki.tech
+   ```
+
+4. Copy `deploy/cloudflared.example.yml` to `~/.cloudflared/config.yml`. Replace
+   the tunnel UUID and credentials path with the values from tunnel creation.
+5. Start the server, then the tunnel:
+
+   ```sh
+   cloudflared tunnel run peeki
+   ```
+
+6. Open **https://peeki.tech**. Portal assets, API requests, JPEG preview, and events
+   all use this origin. Configure Cloudflare to bypass caching for `/api/*` and
+   `/internal/*` and avoid browser challenges on device endpoints. Application
+   tokens still protect device/agent APIs; the owner password protects the portal.
+
+Keep the laptop awake with working Internet and supervise the server, bot, and
+tunnel for the demo. Cloudflare DNS/account authorization must be completed by
+the domain owner. Ngrok with a custom-domain-enabled account is an alternative
+pointing to the same `http://127.0.0.1:8000` origin.
+
+## Wi-Fi firmware
+
+The new sketch is **`firmware/PeekiCam/PeekiCam.ino`**, independent of the original
+course project. It uses the working AI-Thinker pin mapping and MGuest login.
+
+Provision a private device config after local settings are generated:
+
+```sh
+uv run scripts/configure.py --firmware --mguest-sketch ~/S/ECE471/Project1/AI_Thinker_MGuest/AI_Thinker_MGuest.ino
+arduino-cli lib install ArduinoJson
+arduino-cli compile --fqbn esp32:esp32:esp32cam firmware/PeekiCam
+```
+
+`config.h` is gitignored. It contains the upload token, public URL, Wi-Fi settings,
+and HTTPS trust roots. Captive-portal credentials are copied only from the supplied
+local sketch. For a normal access point use `--ssid YOUR_SSID` without the MGuest
+argument; provide the Wi-Fi password through `PEEKI_WIFI_PASSWORD` in your shell.
+Use `--ca-file` if the server certificate needs other trusted PEM roots.
+
+Upload to the correct board port with your usual ESP32 bootloader procedure:
+
+```sh
+arduino-cli upload --fqbn esp32:esp32:esp32cam --port /dev/ttyUSB0 firmware/PeekiCam
+```
+
+Do not run the serial viewer while flashing the same port. The new sketch's serial
+diagnostics use **115200 baud**. It has no serial video output: the camera sends
+JPEGs directly to `https://peeki.tech/api/device/frames`. Check that hostname is
+reachable before moving the device into its powered box.
+
+### Device HTTP contract
+
+- `POST /api/device/frames`: JPEG body, `Authorization: Bearer <device token>`,
+  `X-Boot-Id`, `X-Frame-Sequence`, optional timezone-aware `X-Captured-At`.
+- `POST /api/device/heartbeat`: same token; poll even while capture is paused.
+- Both return `camera_enabled`, `live`, `min_upload_ms`, `refresh_ms`,
+  `diff_threshold`, and `server_time`.
+- JPEG limit: 1 MB / 2 megapixels. Default firmware: VGA. Preview is transient.
+
+The firmware compares decoded 1/8-scale pixels against the last uploaded frame.
+The server gates inference independently. A browser viewing the camera requests
+faster uploads without forcing inference on every frame.
+
+## Main components
+
+| Path | Role |
+| --- | --- |
+| `peeki/server.py` | Portal/session/device/internal APIs, streams, static assets |
+| `peeki/runtime.py` | Frame gating, visual logs, watch transitions, memory tools |
+| `peeki/brain.py` | Shared Grok persona and tool-use loop |
+| `peeki/vision.py` | JPEG validation, differencing, Grok visual analysis |
+| `peeki/db.py`, `migrations/` | Neon persistence and durable leased jobs |
+| `agent.py` | One Relay consumer; server tools, replies and proactive alerts |
+| `frontend/` | Responsive Svelte portal |
+| `loops/` | Supplied listening/talking loops; served via `/media/` |
+
+Only descriptive text is retained in this release. “Save that” pins a text memory.
+No raw clips/images are stored. Calls, image retention and embeddings are deferred.
+Normal Relay event replay is durable; a Relay full-sync request currently stops with
+an explicit error rather than acknowledging an incomplete recovery.
+
+## Checks
+
+```sh
+uv run ruff check peeki agent.py scripts tests
+uv run pytest
+```
+
+Database integration tests require an **isolated local Postgres**, never your Neon
+production database. They create/drop temporary test databases:
+
+```sh
+docker run -d --name peeki-test-postgres -e POSTGRES_PASSWORD=peeki-test-only -p 127.0.0.1:55432:5432 postgres:17-alpine
+PEEKI_TEST_DATABASE_URL=postgresql://postgres:peeki-test-only@127.0.0.1:55432/postgres uv run pytest
+```
+
+Frontend: `npm run check` and `npm run build` in `frontend/`. Firmware compilation
+does not prove Wi-Fi/captive-portal access; verify uploads with the physical board.
+
+Browser checks: point a local server at a disposable local Postgres database, set
+`XAI_API_KEY=''` for that test process, and run `npx playwright test` in `frontend/`.
+The test uses local Chrome, reads the portal password from `.env.local`, and exercises
+login, watch creation/pause, navigation, modal keyboard behavior, and a mobile viewport.
+It does not send Relay messages. Screenshots go to `/tmp/opencode/peeki-*.png`.

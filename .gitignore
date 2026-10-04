@@ -1,2 +1,16 @@
 .env
 relay.json
+.env.local
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.log
+owner.json
+frontend/node_modules/
+frontend/dist/
+frontend/test-results/
+frontend/playwright-report/
+firmware/PeekiCam/config.h
+firmware/PeekiCam/peeki-ca.pem
+.data/

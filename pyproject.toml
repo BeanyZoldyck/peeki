@@ -1,9 +1,26 @@
 [project]
-name = "relay-test"
+name = "peeki"
 version = "0.1.0"
 requires-python = ">=3.13"
 dependencies = [
+    "asyncpg>=0.30.0",
+    "fastapi>=0.115.0",
     "httpx>=0.28.1",
+    "pillow>=11.0.0",
     "python-dotenv>=1.2.4",
     "relaymessenger>=0.1.0",
+    "uvicorn>=0.34.0",
 ]
+
+[dependency-groups]
+dev = ["pytest>=8.3", "pytest-asyncio>=0.25", "ruff>=0.11"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
