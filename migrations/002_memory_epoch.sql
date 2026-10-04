@@ -1,0 +1,1 @@
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS memory_epoch bigint NOT NULL DEFAULT 0;

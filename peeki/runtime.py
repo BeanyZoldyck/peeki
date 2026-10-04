@@ -1,0 +1,499 @@
+import asyncio
+import contextlib
+import logging
+import time
+from collections import defaultdict
+from datetime import datetime, timezone
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+
+from peeki.brain import respond
+from peeki.db import Database, public, utcnow
+from peeki.tool_args import validate
+from peeki.vision import Frame, Grok, decode_jpeg, difference
+
+log = logging.getLogger("peeki")
+
+
+def timestamp(value):
+    if not value:
+        return None
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError("A timezone offset is required for time filters")
+    return parsed.astimezone(timezone.utc)
+
+
+class Runtime:
+    def __init__(self, settings):
+        self.settings = settings
+        self.db = Database(settings)
+        self.grok = Grok(settings)
+        self.frame = None
+        self.previous = None
+        self.previous_description = ""
+        self.last_analysis = 0.0
+        self.last_attempt = 0.0
+        self.live_until = 0.0
+        self.camera_enabled = True
+        self.processing = False
+        self.last_error = ""
+        self.received_frames = 0
+        self.last_heartbeat = None
+        self.agent_seen = None
+        self.revision = 0
+        self.privacy_epoch = 0
+        self.camera_lock = asyncio.Lock()
+        self.memory_lock = asyncio.Lock()
+        self.chat_locks = defaultdict(asyncio.Lock)
+        self.worker = None
+        self.last_telemetry = 0.0
+
+    async def start(self):
+        await self.connect_db()
+        self.worker = asyncio.create_task(self.run())
+
+    async def connect_db(self):
+        try:
+            await self.db.open()
+            if self.db.pool:
+                self.camera_enabled = await self.db.pool.fetchval(
+                    "SELECT camera_enabled FROM devices WHERE id=$1", self.settings.device_id
+                )
+                self.privacy_epoch = await self.db.pool.fetchval(
+                    "SELECT memory_epoch FROM devices WHERE id=$1", self.settings.device_id
+                )
+        except Exception as exc:
+            log.warning("Database startup failed (%s)", type(exc).__name__)
+            await self.db.close()
+            self.db.pool = None
+            self.db.error = "Neon connection failed; check the server configuration"
+
+    async def close(self):
+        if self.worker:
+            self.worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.worker
+        await self.grok.close()
+        await self.db.close()
+
+    def status(self):
+        now = utcnow()
+        age = (now - self.frame.received_at).total_seconds() if self.frame else None
+        connected = bool(self.last_heartbeat and (now - self.last_heartbeat).total_seconds() < 35)
+        state = (
+            "thinking"
+            if self.processing
+            else "watching"
+            if connected and self.camera_enabled
+            else "idle"
+        )
+        return {
+            "device_id": self.settings.device_id,
+            "device_name": self.settings.device_name,
+            "owner_name": self.settings.owner_name,
+            "timezone": self.settings.timezone,
+            "connected": connected,
+            "camera_enabled": self.camera_enabled,
+            "frame_age_s": round(age, 1) if age is not None else None,
+            "observed_at": self.frame.observed_at if self.frame else None,
+            "resolution": f"{self.frame.width} × {self.frame.height}" if self.frame else None,
+            "frames_received": self.received_frames,
+            "state": state,
+            "database_connected": self.db.pool is not None,
+            "database_error": self.db.error,
+            "vision_configured": bool(self.settings.xai_key),
+            "relay_connected": bool(
+                self.agent_seen and (now - self.agent_seen).total_seconds() < 30
+            ),
+            "last_error": self.last_error,
+            "revision": self.revision,
+            "recording": False,
+            "memory_policy": "General visual logs · no clips or images saved",
+        }
+
+    def device_config(self):
+        return {
+            "camera_enabled": self.camera_enabled,
+            "live": time.monotonic() < self.live_until,
+            "min_upload_ms": 600 if time.monotonic() < self.live_until else 1200,
+            "refresh_ms": 15000,
+            "diff_threshold": self.settings.diff_threshold,
+            "server_time": utcnow().isoformat(),
+        }
+
+    async def heartbeat(self, metadata=None):
+        self.last_heartbeat = utcnow()
+        if self.db.pool and time.monotonic() - self.last_telemetry > 10:
+            await self.db.pool.execute(
+                "UPDATE devices SET last_seen_at=$2, metadata=$3 WHERE id=$1",
+                self.settings.device_id,
+                self.last_heartbeat,
+                metadata or {},
+            )
+            self.last_telemetry = time.monotonic()
+        return self.device_config()
+
+    async def ingest(self, jpeg, boot_id, sequence, captured_at=None):
+        if not self.camera_enabled:
+            return self.device_config()
+        thumb, width, height = await asyncio.to_thread(decode_jpeg, jpeg)
+        now = utcnow()
+        key = f"{boot_id}:{sequence}"
+        if self.frame and self.frame.key == key:
+            return self.device_config()
+        if self.frame and self.frame.key.split(":")[0] == boot_id:
+            previous_sequence = int(self.frame.key.split(":")[-1])
+            if sequence < previous_sequence:
+                return self.device_config()
+        observed_at = timestamp(captured_at) if captured_at else now
+        clock_source = "device" if captured_at else "server"
+        if abs((now - observed_at).total_seconds()) > 60:
+            observed_at, clock_source = now, "server_clock_fallback"
+        # Capture can be disabled while JPEG decoding yields to another request.
+        if self.camera_enabled:
+            self.frame = Frame(jpeg, key, observed_at, now, thumb, width, height, clock_source)
+            self.received_frames += 1
+        await self.heartbeat()
+        return self.device_config()
+
+    async def run(self):
+        while True:
+            try:
+                if self.db.pool is None:
+                    await asyncio.sleep(10)
+                    await self.connect_db()
+                    continue
+                frame = self.frame
+                if (
+                    self.camera_enabled
+                    and frame
+                    and self.settings.xai_key
+                    and (utcnow() - frame.received_at).total_seconds() < 35
+                    and time.monotonic() - self.last_attempt >= self.settings.inference_interval
+                    and (not self.previous or frame.key != self.previous.key)
+                ):
+                    changed = difference(
+                        self.previous.thumbnail if self.previous else None, frame.thumbnail
+                    )
+                    if (
+                        changed >= self.settings.diff_threshold
+                        or time.monotonic() - self.last_analysis >= self.settings.refresh_interval
+                    ):
+                        await self.analyze(frame)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.last_error = f"Visual logging failed ({type(exc).__name__}); retrying"
+                log.warning("Visual logging failed (%s)", type(exc).__name__)
+                await asyncio.sleep(5)
+            await asyncio.sleep(0.5)
+
+    async def analyze(self, frame, question=None):
+        async with self.camera_lock:
+            self.db.ready()
+            if not self.camera_enabled or not self.frame:
+                raise RuntimeError("Camera capture is paused or its frame was cleared")
+            if question:
+                # A monitor analysis may have held the lock while Identify waited.
+                frame = self.frame
+                if (utcnow() - frame.received_at).total_seconds() > 5:
+                    raise RuntimeError("The current camera frame is stale; please try again")
+            epoch = self.privacy_epoch
+            self.processing = True
+            self.last_attempt = time.monotonic()
+            started = time.monotonic()
+            prior = self.previous
+            if prior and (frame.observed_at - prior.observed_at).total_seconds() > 90:
+                prior = None
+            if prior and prior.key == frame.key:
+                prior = None
+            watches = [w for w in await self.db.watches() if w["enabled"]] if not question else []
+            try:
+                result, usage = await self.grok.observe(
+                    frame, prior, self.previous_description, watches, question
+                )
+                if epoch != self.privacy_epoch or not self.camera_enabled:
+                    raise RuntimeError(
+                        "Analysis discarded because capture or memory policy changed"
+                    )
+                observation_id = uuid4()
+                async with self.db.pool.acquire() as conn:
+                    async with conn.transaction():
+                        await conn.execute(
+                            """INSERT INTO observations(id, device_id, frame_key, kind, observed_at,
+                            received_at, previous_observed_at, description, change_description, model, metadata)
+                            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)""",
+                            observation_id,
+                            self.settings.device_id,
+                            frame.key,
+                            "identify" if question else "general",
+                            frame.observed_at,
+                            frame.received_at,
+                            prior.observed_at if prior else None,
+                            result.description,
+                            result.change_description,
+                            self.settings.vision_model,
+                            {
+                                "clock_source": frame.clock_source,
+                                "elapsed_seconds": (
+                                    frame.observed_at - prior.observed_at
+                                ).total_seconds()
+                                if prior
+                                else None,
+                                "prompt_version": 1,
+                            },
+                        )
+                        # Recheck enabled state inside the transaction: a paused watch cannot send a late alert.
+                        valid_ids = {str(w["id"]) for w in watches}
+                        for match in result.watches:
+                            if match.watch_id not in valid_ids:
+                                continue
+                            watch = await conn.fetchrow(
+                                "SELECT * FROM watches WHERE id=$1 FOR UPDATE", UUID(match.watch_id)
+                            )
+                            if not watch or not watch["enabled"]:
+                                continue
+                            active = watch["active"] if prior else False
+                            if match.event_detected and not active:
+                                await self.db.enqueue(
+                                    "notify",
+                                    f"watch:{watch['id']}:{frame.key}",
+                                    {
+                                        "observation_id": str(observation_id),
+                                        "watch_id": str(watch["id"]),
+                                        "instruction": watch["instruction"],
+                                        "description": result.description,
+                                        "change_description": result.change_description,
+                                        "observed_at": frame.observed_at.isoformat(),
+                                    },
+                                    conn,
+                                )
+                            if match.condition_present is not None:
+                                await conn.execute(
+                                    "UPDATE watches SET active=$2,last_matched_at=CASE WHEN $2 THEN $3::timestamptz ELSE NULL END WHERE id=$1",
+                                    watch["id"],
+                                    match.condition_present,
+                                    frame.observed_at,
+                                )
+                        await self.record_run(conn, frame, started, "ok", usage)
+                if not question:
+                    self.previous, self.previous_description = frame, result.description
+                    self.last_analysis = time.monotonic()
+                self.last_error = ""
+                self.revision += 1
+                return {
+                    "observation_id": str(observation_id),
+                    "observed_at": frame.observed_at,
+                    "description": result.description,
+                    "change_description": result.change_description,
+                }
+            except Exception:
+                with contextlib.suppress(Exception):
+                    await self.record_run(self.db.pool, frame, started, "failed", {})
+                raise
+            finally:
+                self.processing = False
+
+    async def record_run(self, conn, frame, started, outcome, usage):
+        await conn.execute(
+            """INSERT INTO inference_runs(id,device_id,frame_key,observed_at,model,latency_ms,outcome,usage)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8)""",
+            uuid4(),
+            self.settings.device_id,
+            frame.key,
+            frame.observed_at,
+            self.settings.vision_model,
+            int((time.monotonic() - started) * 1000),
+            outcome,
+            usage,
+        )
+
+    async def execute(self, name, args, request_id="portal"):
+        args = validate(name, args)
+        if name == "get_status":
+            return self.status()
+        pool = self.db.ready()
+        if name == "search_observations":
+            start, end = timestamp(args.get("start")), timestamp(args.get("end"))
+            if start and end and start >= end:
+                raise ValueError("start must precede end")
+            rows = await self.db.search(
+                args.get("query", ""),
+                start,
+                end,
+                args.get("limit", 50),
+                timestamp(args.get("before")),
+            )
+            return {
+                "observations": rows,
+                "count": len(rows),
+                "order": "newest first",
+                "next_before": rows[-1]["observed_at"] if rows else None,
+                "coverage": "Change-sampled frames, not continuous recording. Gaps are unobserved; absence of a log is not proof of absence.",
+            }
+        if name == "list_watches":
+            return await self.db.watches()
+        if name == "create_watch":
+            instruction = str(args["instruction"]).strip()
+            if not 1 <= len(instruction) <= 2000:
+                raise ValueError("Watch instruction must be 1–2000 characters")
+            watch_id = uuid5(NAMESPACE_URL, f"peeki:{request_id}:watch:{instruction.lower()}")
+            keywords = args.get("keywords", [])
+            if (
+                not isinstance(keywords, list)
+                or len(keywords) > 20
+                or any(not isinstance(k, str) or len(k) > 120 for k in keywords)
+            ):
+                raise ValueError("Provide at most 20 short keywords")
+            await pool.execute(
+                """INSERT INTO watches(id,device_id,instruction,keywords) VALUES($1,$2,$3,$4)
+                ON CONFLICT(id) DO NOTHING""",
+                watch_id,
+                self.settings.device_id,
+                instruction,
+                keywords,
+            )
+            self.revision += 1
+            return public(await pool.fetchrow("SELECT * FROM watches WHERE id=$1", watch_id))
+        if name == "set_watch":
+            if not isinstance(args["enabled"], bool):
+                raise ValueError("enabled must be boolean")
+            row = await pool.fetchrow(
+                "UPDATE watches SET enabled=$2,active=false WHERE id=$1 AND device_id=$3 RETURNING *",
+                UUID(args["watch_id"]),
+                args["enabled"],
+                self.settings.device_id,
+            )
+            if not row:
+                raise ValueError("Watch not found")
+            if not args["enabled"]:
+                await pool.execute(
+                    "UPDATE jobs SET status='cancelled' WHERE kind='notify' AND payload->>'watch_id'=$1 AND status IN ('pending','running')",
+                    args["watch_id"],
+                )
+            self.revision += 1
+            return dict(row)
+        if name == "get_current_view":
+            if not self.camera_enabled:
+                raise RuntimeError("Camera capture is paused")
+            self.live_until = time.monotonic() + 20
+            for _ in range(24):
+                if self.frame and (utcnow() - self.frame.received_at).total_seconds() <= 3:
+                    return await self.analyze(self.frame, str(args["question"])[:2000])
+                await asyncio.sleep(0.5)
+            raise RuntimeError("No fresh camera frame arrived; Peeki may be offline")
+        if name == "save_observation":
+            row = await pool.fetchrow(
+                "UPDATE observations SET saved=true WHERE id=$1 AND device_id=$2 RETURNING *",
+                UUID(args["observation_id"]),
+                self.settings.device_id,
+            )
+            if not row:
+                raise ValueError("Memory not found")
+            self.revision += 1
+            return {"saved": dict(row), "retained": "text only; no image or clip"}
+        if name == "set_camera":
+            if not isinstance(args["enabled"], bool):
+                raise ValueError("enabled must be boolean")
+            # Signal in-flight inference immediately, then await its completion.
+            self.camera_enabled = args["enabled"]
+            self.privacy_epoch = await pool.fetchval(
+                "UPDATE devices SET memory_epoch=memory_epoch+1 WHERE id=$1 RETURNING memory_epoch",
+                self.settings.device_id,
+            )
+            async with self.camera_lock:
+                await pool.execute(
+                    "UPDATE devices SET camera_enabled=$2 WHERE id=$1",
+                    self.settings.device_id,
+                    args["enabled"],
+                )
+                self.frame = self.previous = None
+                self.previous_description = ""
+                if not self.camera_enabled:
+                    await pool.execute(
+                        "UPDATE jobs SET status='cancelled' WHERE kind='notify' AND status IN ('pending','running')"
+                    )
+            self.revision += 1
+            return self.status()
+        if name == "forget_observations":
+            start, end = timestamp(args["start"]), timestamp(args["end"])
+            if not start or not end or start >= end:
+                raise ValueError("Provide a valid start and end time with timezone offsets")
+            self.privacy_epoch = await pool.fetchval(
+                "UPDATE devices SET memory_epoch=memory_epoch+1 WHERE id=$1 RETURNING memory_epoch",
+                self.settings.device_id,
+            )
+            async with self.camera_lock:
+                async with self.memory_lock, pool.acquire() as conn:
+                    async with conn.transaction():
+                        deleted = await conn.fetch(
+                            "DELETE FROM observations WHERE device_id=$1 AND observed_at >= $2 AND observed_at < $3 RETURNING id",
+                            self.settings.device_id,
+                            start,
+                            end,
+                        )
+                        await conn.execute(
+                            "DELETE FROM inference_runs WHERE device_id=$1 AND observed_at >= $2 AND observed_at < $3",
+                            self.settings.device_id,
+                            start,
+                            end,
+                        )
+                        # Scrub content-bearing contexts to prevent forgotten memories resurfacing.
+                        await conn.execute("DELETE FROM conversations")
+                        await conn.execute(
+                            "UPDATE jobs SET payload='{}',result=NULL,status='cancelled' WHERE kind='notify'"
+                        )
+                        await conn.execute(
+                            """UPDATE jobs SET payload='{}',result=NULL,status='cancelled'
+                            WHERE kind='relay' AND dedupe_key != $1""",
+                            f"relay:{request_id}",
+                        )
+                        await conn.execute(
+                            "INSERT INTO privacy_events(id,device_id,kind,deleted_count) VALUES($1,$2,'forget',$3)",
+                            uuid4(),
+                            self.settings.device_id,
+                            len(deleted),
+                        )
+                self.frame = self.previous = None
+                self.previous_description = ""
+                self.revision += 1
+            return {
+                "deleted": len(deleted),
+                "conversation_context_cleared": True,
+                "privacy_epoch": self.privacy_epoch,
+                "relay_messages": "Already-sent Relay messages are not deleted",
+            }
+        raise ValueError(f"Unknown tool: {name}")
+
+    async def store_turn(self, chat_id, request_id, role, content, privacy_epoch):
+        async with self.memory_lock:
+            if privacy_epoch != self.privacy_epoch:
+                raise RuntimeError(
+                    "Memory changed while this reply was being composed; please retry"
+                )
+            await self.db.turn(chat_id, request_id, role, content)
+
+    async def chat(self, chat_id, request_id, text):
+        async with self.chat_locks[chat_id]:
+            pool = self.db.ready()
+            cached = await pool.fetchval(
+                "SELECT content FROM conversations WHERE chat_id=$1 AND request_id=$2 AND role='assistant'",
+                chat_id,
+                request_id,
+            )
+            if cached:
+                return cached
+            history = await self.db.history(chat_id)
+            epoch = self.privacy_epoch
+            await self.store_turn(chat_id, request_id, "user", text, epoch)
+
+            async def execute(name, args):
+                nonlocal epoch
+                result = await self.execute(name, args, request_id)
+                if name == "forget_observations":
+                    epoch = result["privacy_epoch"]
+                return result
+
+            answer = await respond(self.grok, execute, history, text, self.settings.timezone)
+            await self.store_turn(chat_id, request_id, "assistant", answer, epoch)
+            return answer

@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "skills": {
+    "relay": {
+      "source": "RelayMessenger/Relay-SDK",
+      "sourceType": "github",
+      "skillPath": "skills/relay/SKILL.md",
+      "computedHash": "19fa0c5c30b63e88a25337a5b3e9d0060c1028544842ff0e347807a1066d7a6f"
+    }
+  }
+}
