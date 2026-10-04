@@ -370,7 +370,7 @@ async def test_call_startup_joins_before_muting_and_cleans_up(monkeypatch):
     monkeypatch.setenv("RELAY_AGENT_TOKEN", "test-not-a-secret")
     monkeypatch.setattr(relaymessenger.calls, "RelayCallTransport", Transport)
     monkeypatch.setattr(peeki.calls.websockets, "connect", lambda *args, **kwargs: SocketContext())
-    for name in ("send_audio", "read_transcripts", "answer_turns"):
+    for name in ("send_audio", "read_transcripts", "answer_turns", "update_camera"):
         monkeypatch.setattr(PeekiCall, name, wait)
     monkeypatch.setattr(PeekiCall, "send_video", end)
     agent = SimpleNamespace(

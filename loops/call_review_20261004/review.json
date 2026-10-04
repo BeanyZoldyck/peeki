@@ -1,0 +1,21 @@
+{
+  "approved": true,
+  "clips": {
+    "talking": {
+      "duration": 6.541667,
+      "size": [
+        720,
+        1280
+      ],
+      "audio_tracks": 0
+    },
+    "listening": {
+      "duration": 6.541667,
+      "size": [
+        720,
+        1280
+      ],
+      "audio_tracks": 0
+    }
+  }
+}

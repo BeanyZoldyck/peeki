@@ -1,0 +1,21 @@
+{
+  "approved": true,
+  "frame_size": [
+    136,
+    116
+  ],
+  "clips": {
+    "talking": {
+      "fps": 24.0,
+      "frames": 157,
+      "columns": 12,
+      "source_sha256": "279f5c7d80cb23e5cee15700f745104fc6a907c79e6a676bbf084850a096643d"
+    },
+    "listening": {
+      "fps": 24.0,
+      "frames": 157,
+      "columns": 12,
+      "source_sha256": "fb6d0df22b71c80d0f831ad96195a0bbc99ca1629c5911fd8425bbb68d80ab88"
+    }
+  }
+}

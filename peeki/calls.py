@@ -1,6 +1,6 @@
 """Relay calls: ElevenLabs STT/TTS, shared Grok tools, live camera + captions.
 
-No generated avatar or recorded audio/video. Only final
+User-approved talking/listening loops accompany the live camera. No recorded audio/video. Only final
 speech transcripts enter the same text conversation as Relay messages.
 """
 
@@ -11,11 +11,14 @@ import io
 import json
 import logging
 import re
+import time
 from uuid import uuid4
 
 import httpx
 import websockets
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+from peeki.call_animation import AVATAR_BOX, load_call_animations
 
 log = logging.getLogger("peeki.calls")
 # Relay aspect-fills video on phones. A 9:16 track plus horizontal safe
@@ -73,15 +76,18 @@ def wrap_caption(draw, text, font, width, max_lines):
     return lines
 
 
-def render_video(jpeg, caption, heard=""):
+def render_video(jpeg, caption, heard="", companion=None):
     """Portrait safe-area composition, not a landscape frame stretched tall."""
     canvas = Image.new("RGB", (WIDTH, HEIGHT), "#faf8f5")
     draw = ImageDraw.Draw(canvas)
     font = ImageFont.truetype("DejaVuSans.ttf", 28)
     small = ImageFont.truetype("DejaVuSans.ttf", 20)
     title = ImageFont.truetype("DejaVuSans.ttf", 40)
-    draw.text((WIDTH // 2, 180), "peeki", anchor="mt", font=title, fill="#392f29")
-    draw.text((WIDTH // 2, 238), "A little eye on things", anchor="mt", font=small, fill="#96704f")
+    heading_x = 420 if companion is not None else WIDTH // 2
+    if companion is not None:
+        canvas.paste(companion, AVATAR_BOX[:2], companion)
+    draw.text((heading_x, 180), "peeki", anchor="mt", font=title, fill="#392f29")
+    draw.text((heading_x, 238), "A little eye on things", anchor="mt", font=small, fill="#96704f")
     draw.rectangle((SAFE_LEFT, CAMERA_TOP, SAFE_RIGHT, CAMERA_BOTTOM), fill="#211e1b")
     if jpeg:
         with Image.open(io.BytesIO(jpeg)) as image:
@@ -96,7 +102,9 @@ def render_video(jpeg, caption, heard=""):
                 ),
             )
     else:
-        for index, line in enumerate(("My little eyes are resting.", "No live camera feed right now.")):
+        for index, line in enumerate(
+            ("My little eyes are resting.", "No live camera feed right now.")
+        ):
             draw.text((WIDTH // 2, 433 + index * 38), line, anchor="mt", font=font, fill="#fef0ca")
     # Keep essential text away from top status bars and bottom call controls.
     draw.rounded_rectangle(
@@ -126,8 +134,11 @@ class PeekiCall:
         self.speech_revision = 0
         self.in_utterance = False
         self.voice_failed = False
+        self.speaking = False
+        self.latest_jpeg = None
 
     def interrupt_speech(self):
+        self.speaking = False
         self.speech_revision += 1
         if self.speech_task:
             self.speech_task.cancel()
@@ -273,6 +284,12 @@ class PeekiCall:
             log.warning("Call error reply unavailable (%s); still listening", type(exc).__name__)
 
     async def speak(self, text, revision):
+        try:
+            await self._speak_audio(text, revision)
+        finally:
+            self.speaking = False
+
+    async def _speak_audio(self, text, revision):
         import numpy as np
         from relaymessenger.calls import RelayAudioFrame
 
@@ -306,6 +323,7 @@ class PeekiCall:
                 await self.transport.write_audio(
                     RelayAudioFrame(np.frombuffer(chunk, dtype="<i2").copy(), 24000, 1)
                 )
+                self.speaking = True
                 samples_sent += len(chunk) // 2
         await self.transport.wait_for_playout()
         log.info("Call speech playout finished: %s (%d PCM samples)", self.call_id, samples_sent)
@@ -336,9 +354,8 @@ class PeekiCall:
             finally:
                 self.speech_task = None
 
-    async def send_video(self, source):
-        from relaymessenger.calls import RelayVideoFrame
-
+    async def update_camera(self):
+        # HTTP camera polling is independent of the animation's 24 FPS clock.
         while True:
             jpeg = None
             try:
@@ -349,14 +366,40 @@ class PeekiCall:
                     response.raise_for_status()
             except httpx.RequestError:
                 pass
+            self.latest_jpeg = jpeg
+            await asyncio.sleep(0.25)
+
+    async def send_video(self, source):
+        from relaymessenger.calls import RelayVideoFrame
+
+        try:
+            clips = await asyncio.to_thread(load_call_animations)
+        except Exception as exc:
+            log.warning(
+                "Call companion unavailable (%s); preserving camera and captions",
+                type(exc).__name__,
+            )
+            clips = None
+        state, started = "listening", time.monotonic()
+        next_frame = started
+        while True:
+            now = time.monotonic()
+            current = "talking" if self.speaking else "listening"
+            if current != state:
+                state, started = current, now
+            companion = clips[state].frame_at(now - started) if clips else None
             # Rendering also replaces the previous live image immediately when
             # the server says paused/stale; no frozen image labelled as live.
             source.capture_frame(
                 RelayVideoFrame(
-                    WIDTH, HEIGHT, "rgb24", render_video(jpeg, self.caption, self.heard)
+                    WIDTH,
+                    HEIGHT,
+                    "rgb24",
+                    render_video(self.latest_jpeg, self.caption, self.heard, companion),
                 )
             )
-            await asyncio.sleep(0.25)
+            next_frame = max(next_frame + 1 / 24, time.monotonic())
+            await asyncio.sleep(max(0, next_frame - time.monotonic()))
 
     async def run(self):
         import os
@@ -412,6 +455,7 @@ class PeekiCall:
                         self.answer_turns(),
                         self.speak_replies(),
                         self.send_video(source),
+                        self.update_camera(),
                         self.done.wait(),
                     )
                 ]

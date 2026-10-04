@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Peeki · Call animation review</title>
+    <style>
+      * { box-sizing: border-box; }
+      body { margin: 0; padding: 32px 20px; background: #faf8f5; color: #392f29; font: 16px/1.5 system-ui, sans-serif; }
+      main { max-width: 940px; margin: auto; }
+      h1 { margin: 0 0 8px; font-size: 28px; }
+      p { margin: 0 0 24px; color: #76675c; }
+      .clips { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
+      article { padding: 18px; border: 1px solid #e5dcd1; border-radius: 20px; background: #fffdf9; }
+      h2 { font-size: 19px; margin: 0 0 12px; }
+      video { display: block; width: 100%; aspect-ratio: 9 / 16; background: #faf8f5; border-radius: 12px; }
+      article p { font-size: 14px; margin: 12px 0; }
+      a { color: #805844; }
+      .note { margin-top: 24px; font-size: 14px; }
+      @media (max-width: 620px) { .clips { grid-template-columns: 1fr; } }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Peeki’s call loops</h1>
+      <p>Approved for calls. Talking plays during speech; listening plays otherwise.</p>
+      <div class="clips">
+        <article>
+          <h2>Talking</h2>
+          <video src="talking.mp4" poster="frame.png" controls autoplay loop muted playsinline preload="auto"></video>
+          <p>Small talking mouth movements, blinks, and gentle nods.</p>
+          <a href="talking.mp4" download>Download talking loop</a>
+        </article>
+        <article>
+          <h2>Listening / idle</h2>
+          <video src="listening.mp4" poster="frame.png" controls autoplay loop muted playsinline preload="auto"></video>
+          <p>Closed mouth, quiet blinks, and an attentive nod.</p>
+          <a href="listening.mp4" download>Download listening loop</a>
+        </article>
+      </div>
+      <p class="note">Seven-second sources, with the final half-second blended into the first: each loop is approximately 6.54 seconds. 720×1280, no audio. Neither animation is synchronized to individual words.</p>
+      <a href="frame.png">View the closed-mouth reference frame</a>
+    </main>
+  </body>
+</html>

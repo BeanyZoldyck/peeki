@@ -1,0 +1,26 @@
+{
+  "cap_usd": 1.2,
+  "reserved_usd": 1.2,
+  "approval": "approved by user for Relay calls",
+  "source": "mascot.png (original Peeki profile artwork)",
+  "submissions": {
+    "frame": {
+      "status": "done",
+      "reserved_usd": 0.2,
+      "model": "grok-imagine-image-2.0"
+    },
+    "talking": {
+      "status": "done",
+      "reserved_usd": 0.5,
+      "request_id": "efbab71a-f3cd-9895-be6a-1501d6b7f65d",
+      "model": "grok-imagine-video-1.5-lite"
+    },
+    "listening": {
+      "status": "done",
+      "reserved_usd": 0.5,
+      "request_id": "3dd0824e-c96b-939e-9abb-1d8803e385c2",
+      "model": "grok-imagine-video-1.5-lite"
+    }
+  },
+  "note": "Reservation estimate, not an invoice. No automatic paid retries."
+}
