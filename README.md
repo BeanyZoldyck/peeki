@@ -61,6 +61,9 @@ streamed ElevenLabs speech. The TTS model is `eleven_multilingual_v2`, matching
 the approved sample: stability 0.4, similarity 0.75, style 0.5, speaker boost on,
 speed 1.0. Speech stops and queued audio clears when you interrupt. Evidence
 UUIDs and Markdown syntax are not read aloud. Text chats remain text-only.
+The video track is 720×1280 portrait. The camera is an aspect-preserving inset;
+captions wrap by pixel width inside central safe margins, above the phone's
+bottom call controls. The layout is tested against tall-phone aspect-fill crops.
 You can ask about memories, create/pause watches, Identify, save/forget text,
 pause/resume the camera, or request a torch pulse just as in text chat.
 

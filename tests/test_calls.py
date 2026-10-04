@@ -8,12 +8,22 @@ from unittest.mock import AsyncMock
 import httpx
 import numpy as np
 from fastapi.testclient import TestClient
-from PIL import Image
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 from agent import PeekiAgent
-from peeki.calls import HEIGHT, WIDTH, PeekiCall, render_video, speech_text
+from peeki.calls import (
+    HEIGHT,
+    SAFE_LEFT,
+    SAFE_RIGHT,
+    WIDTH,
+    PeekiCall,
+    render_video,
+    speech_text,
+    wrap_caption,
+)
 from peeki.config import Settings
 from peeki.db import utcnow
+from peeki.runtime import Runtime
 from peeki.server import create_app
 from peeki.vision import Frame, decode_jpeg
 
@@ -22,10 +32,40 @@ def test_video_preserves_camera_proportions_and_replaces_missing_feed():
     buffer = io.BytesIO()
     Image.new("RGB", (320, 240), "red").save(buffer, "JPEG")
     image = Image.frombytes("RGB", (WIDTH, HEIGHT), render_video(buffer.getvalue(), "A reply"))
-    assert image.getpixel((320, 240))[0] > 240
-    assert image.getpixel((320, 630)) == (250, 248, 245)
+    assert (WIDTH, HEIGHT) == (720, 1280)
+    assert image.getpixel((360, 468))[0] > 240
+    assert image.getpixel((360, 1200)) == (250, 248, 245)
     offline = Image.frombytes("RGB", (WIDTH, HEIGHT), render_video(None, "A reply"))
-    assert offline.getpixel((320, 240)) != image.getpixel((320, 240))
+    assert offline.getpixel((360, 350)) != image.getpixel((360, 350))
+
+
+def test_portrait_call_content_survives_tall_phone_aspect_fill():
+    caption = "I'm happy you're here with me! We can check memories, set watches, or look through my camera together."
+    portrait = Image.frombytes("RGB", (WIDTH, HEIGHT), render_video(None, caption))
+    bounds = ImageChops.difference(portrait, Image.new("RGB", portrait.size, "#faf8f5")).getbbox()
+    assert bounds[0] >= SAFE_LEFT
+    assert bounds[2] <= SAFE_RIGHT + 1
+    assert bounds[1] >= 160
+    assert bounds[3] <= 1011
+    # Match the user's 924x2000 screenshot: aspect-fill crops the sides.
+    visible_width = HEIGHT * 924 / 2000
+    crop_left = (WIDTH - visible_width) / 2
+    assert bounds[0] > crop_left
+    assert bounds[2] < WIDTH - crop_left
+    phone = ImageOps.fit(portrait, (390, 844))
+    phone_bounds = ImageChops.difference(phone, Image.new("RGB", phone.size, "#faf8f5")).getbbox()
+    assert phone_bounds[0] > 10 and phone_bounds[2] < 380
+    assert phone_bounds[1] > 100 and phone_bounds[3] < 675
+
+
+def test_captions_wrap_by_pixel_width_even_for_wide_and_unbroken_text():
+    draw = ImageDraw.Draw(Image.new("RGB", (WIDTH, HEIGHT)))
+    font = ImageFont.truetype("DejaVuSans.ttf", 28)
+    for text in ("WWW " * 80, "W" * 200, "A short caption."):
+        lines = wrap_caption(draw, text, font, 488, 6)
+        assert 0 < len(lines) <= 6
+        assert all(draw.textlength(line, font=font) <= 488 for line in lines)
+    assert wrap_caption(draw, "W" * 200, font, 488, 6)[-1].endswith("…")
 
 
 def test_call_frame_requires_auth_and_never_returns_paused_or_stale_images():
@@ -46,6 +86,56 @@ def test_call_frame_requires_auth_and_never_returns_paused_or_stale_images():
         app.state.runtime.camera_enabled = True
         app.state.runtime.frame.received_at = now - timedelta(seconds=4)
         assert client.get("/internal/camera/call.jpg", headers=headers).status_code == 404
+
+
+async def test_portal_camera_tool_can_save_its_reply_after_epoch_change():
+    runtime = Runtime(Settings(database_url="", xai_key=""))
+    stored = []
+
+    class Pool:
+        async def fetchval(self, query, *args):
+            return runtime.privacy_epoch + 1 if query.startswith("UPDATE devices") else None
+
+        async def execute(self, *args):
+            return None
+
+    pool = Pool()
+
+    async def history(*args):
+        return []
+
+    async def turn(chat_id, request_id, role, content):
+        stored.append((role, content))
+
+    runtime.db = SimpleNamespace(
+        pool=pool, error="", ready=lambda: pool, history=history, turn=turn
+    )
+    count = 0
+
+    async def complete(messages, **kwargs):
+        nonlocal count
+        count += 1
+        if count == 1:
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "resume",
+                        "type": "function",
+                        "function": {
+                            "name": "set_camera",
+                            "arguments": '{"enabled":true}',
+                        },
+                    }
+                ],
+            }, {}
+        return {"role": "assistant", "content": "My camera is on."}, {}
+
+    runtime.grok = SimpleNamespace(complete=complete)
+    assert await runtime.chat("portal", "resume-turn", "Resume your camera") == "My camera is on."
+    assert runtime.privacy_epoch == 1
+    assert stored[-1] == ("assistant", "My camera is on.")
 
 
 def fake_agent():
@@ -132,6 +222,39 @@ async def test_call_turn_reuses_shared_brain_and_idempotent_send_after_failure()
     assert agent.answer.call_args.args[1] == "stable-turn-id"
     assert send.call_args_list[0] == send.call_args_list[1]
     assert session.speech_queue.qsize() == 1
+
+
+async def test_failed_turn_does_not_drop_the_call_or_block_next_turn():
+    reported = asyncio.Event()
+    delivered = asyncio.Event()
+
+    async def send(*args):
+        delivered.set()
+
+    agent = SimpleNamespace(
+        answer=AsyncMock(side_effect=[RuntimeError("save failed")] * 3 + ["I'm still here."]),
+        call_grok=object(),
+        relay=SimpleNamespace(chats=SimpleNamespace(messages=SimpleNamespace(send=send))),
+    )
+    session = PeekiCall(agent, "test", "owner")
+
+    async def report(request_id):
+        reported.set()
+
+    session.report_turn_failure = report
+    session.turns.put_nowait(("failed", "Resume your camera"))
+    session.turns.put_nowait(("next", "Are you still there?"))
+    task = asyncio.create_task(session.answer_turns())
+    try:
+        async with asyncio.timeout(6):
+            await reported.wait()
+            await delivered.wait()
+        assert not task.done()
+        assert not session.done.is_set()
+        assert session.caption == "I'm still here."
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def test_audio_backpressure_ends_call_instead_of_altering_commands():

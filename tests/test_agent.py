@@ -1,9 +1,64 @@
 from types import SimpleNamespace
 
 import httpx
+import pytest
 
 from agent import PeekiAgent
 from peeki.server import create_app
+
+
+@pytest.mark.parametrize("tool_name", ["set_camera", "forget_observations"])
+async def test_agent_tracks_its_own_camera_or_forget_epoch(tool_name):
+    agent = PeekiAgent.__new__(PeekiAgent)
+    epoch = 7
+    stored = []
+    calls = 0
+
+    async def api(method, path, **kwargs):
+        nonlocal epoch
+        if path == "/internal/history":
+            return {
+                "cached_reply": None,
+                "history": [],
+                "privacy_epoch": epoch,
+                "timezone": "America/Detroit",
+            }
+        body = kwargs["json"]
+        if path == "/internal/tools":
+            epoch += 1
+            return {"privacy_epoch": epoch, "camera_enabled": True}
+        if path == "/internal/turn":
+            assert body["privacy_epoch"] == epoch, "Own tool must not invalidate the final reply"
+            stored.append(body)
+            return {"ok": True}
+        raise AssertionError(path)
+
+    async def complete(messages, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "camera",
+                        "type": "function",
+                        "function": {
+                            "name": tool_name,
+                            "arguments": '{"enabled":true}'
+                            if tool_name == "set_camera"
+                            else '{"start":"2026-10-03T00:00:00Z","end":"2026-10-04T00:00:00Z"}',
+                        },
+                    }
+                ],
+            }, {}
+        return {"role": "assistant", "content": "Done."}, {}
+
+    agent.api = api
+    agent.grok = SimpleNamespace(complete=complete)
+    assert await agent.answer("owner", "test-turn", "Resume your camera") == "Done."
+    assert stored[-1]["privacy_epoch"] == 8
 
 
 async def test_relay_adapter_uses_server_tools_and_reuses_reply(settings):

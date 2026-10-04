@@ -11,7 +11,6 @@ import io
 import json
 import logging
 import re
-import textwrap
 from uuid import uuid4
 
 import httpx
@@ -19,7 +18,12 @@ import websockets
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 log = logging.getLogger("peeki.calls")
-WIDTH, HEIGHT = 640, 640
+# Relay aspect-fills video on phones. A 9:16 track plus horizontal safe
+# margins survives the additional crop on taller (roughly 9:19.5) screens.
+WIDTH, HEIGHT = 720, 1280
+SAFE_LEFT, SAFE_RIGHT = 96, 624
+CAMERA_TOP, CAMERA_BOTTOM = 270, 666
+CAPTION_TOP, CAPTION_BOTTOM = 714, 1010
 VOICE_SETTINGS = {
     "stability": 0.4,
     "similarity_boost": 0.75,
@@ -42,30 +46,67 @@ def speech_text(text):
     return re.sub(r"[*`#]", "", text).strip()
 
 
+def wrap_caption(draw, text, font, width, max_lines):
+    """Pixel-based wrapping, including long unbroken tokens and truncation."""
+    lines, line = [], ""
+    for word in text.split():
+        candidate = f"{line} {word}" if line else word
+        if draw.textlength(candidate, font=font) <= width:
+            line = candidate
+            continue
+        if line:
+            lines.append(line)
+            line = ""
+        for char in word:
+            if line and draw.textlength(line + char, font=font) > width:
+                lines.append(line)
+                line = ""
+            line += char
+    if line:
+        lines.append(line)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        tail = lines[-1]
+        while tail and draw.textlength(tail + "…", font=font) > width:
+            tail = tail[:-1]
+        lines[-1] = tail.rstrip() + "…"
+    return lines
+
+
 def render_video(jpeg, caption, heard=""):
-    """Camera keeps its aspect ratio; captions occupy a separate footer."""
-    canvas = Image.new("RGB", (WIDTH, HEIGHT), "#211e1b")
+    """Portrait safe-area composition, not a landscape frame stretched tall."""
+    canvas = Image.new("RGB", (WIDTH, HEIGHT), "#faf8f5")
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.truetype("DejaVuSans.ttf", 28)
+    small = ImageFont.truetype("DejaVuSans.ttf", 20)
+    title = ImageFont.truetype("DejaVuSans.ttf", 40)
+    draw.text((WIDTH // 2, 180), "peeki", anchor="mt", font=title, fill="#392f29")
+    draw.text((WIDTH // 2, 238), "A little eye on things", anchor="mt", font=small, fill="#96704f")
+    draw.rectangle((SAFE_LEFT, CAMERA_TOP, SAFE_RIGHT, CAMERA_BOTTOM), fill="#211e1b")
     if jpeg:
         with Image.open(io.BytesIO(jpeg)) as image:
-            image = ImageOps.contain(image.convert("RGB"), (WIDTH, 480))
-            canvas.paste(image, ((WIDTH - image.width) // 2, (480 - image.height) // 2))
-    draw = ImageDraw.Draw(canvas)
-    font = ImageFont.truetype("DejaVuSans.ttf", 18)
-    if not jpeg:
-        draw.text(
-            (20, 215),
-            "Camera paused, offline, or waiting for a fresh frame",
-            font=font,
-            fill="#fef0ca",
-        )
-    draw.rectangle((0, 480, WIDTH, HEIGHT), fill="#faf8f5")
-    draw.text((16, 490), "PEEKI  /  CALL", font=font, fill="#96704f")
-    # Full text also arrives in Relay chat; the video has bounded captions.
-    lines = textwrap.wrap(caption, width=57)[:4]
-    for index, line in enumerate(lines):
-        draw.text((16, 518 + index * 24), line, font=font, fill="#392f29")
-    if heard and not caption:
-        draw.text((16, 518), textwrap.shorten(heard, width=57), font=font, fill="#6c625b")
+            image = ImageOps.contain(
+                image.convert("RGB"), (SAFE_RIGHT - SAFE_LEFT, CAMERA_BOTTOM - CAMERA_TOP)
+            )
+            canvas.paste(
+                image,
+                (
+                    (WIDTH - image.width) // 2,
+                    CAMERA_TOP + (CAMERA_BOTTOM - CAMERA_TOP - image.height) // 2,
+                ),
+            )
+    else:
+        for index, line in enumerate(("My little eyes are resting.", "No live camera feed right now.")):
+            draw.text((WIDTH // 2, 433 + index * 38), line, anchor="mt", font=font, fill="#fef0ca")
+    # Keep essential text away from top status bars and bottom call controls.
+    draw.rounded_rectangle(
+        (SAFE_LEFT, CAPTION_TOP, SAFE_RIGHT, CAPTION_BOTTOM), radius=18, fill="#f0e9df"
+    )
+    label = "PEEKI" if caption else "HEARD YOU" if heard else "PEEKI"
+    draw.text((SAFE_LEFT + 20, CAPTION_TOP + 18), label, font=small, fill="#96704f")
+    text = speech_text(caption or heard)
+    for index, line in enumerate(wrap_caption(draw, text, font, SAFE_RIGHT - SAFE_LEFT - 40, 6)):
+        draw.text((SAFE_LEFT + 20, CAPTION_TOP + 54 + index * 38), line, font=font, fill="#392f29")
     return canvas.tobytes()
 
 
