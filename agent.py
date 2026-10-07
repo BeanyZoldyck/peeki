@@ -6,6 +6,7 @@ The portal debug chat uses the same brain/tool definitions without a Relay conne
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -273,11 +274,17 @@ class PeekiAgent:
                     }
                 ]
             )
+            greeting = hello["content"]
+            # Relay keeps idempotency keys, and the greeting is regenerated on
+            # every start, so a fixed key would collide with different content.
+            # Deriving the key from the text keeps retries idempotent while
+            # allowing a fresh greeting when owner.json was never written.
+            digest = hashlib.sha256(greeting.encode("utf-8")).hexdigest()[:12]
             sent = await self.relay.messages.create(
                 to=[owner_handle],
                 message={
-                    "parts": [{"type": "text", "value": hello["content"]}],
-                    "idempotency_key": f"hello-{self.handle}",
+                    "parts": [{"type": "text", "value": greeting}],
+                    "idempotency_key": f"hello-{self.handle}-{digest}",
                 },
             )
             self.owner = {"handle": owner_handle, "chat_id": sent["chat_id"]}

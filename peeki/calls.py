@@ -19,6 +19,7 @@ import websockets
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from peeki.call_animation import AVATAR_BOX, load_call_animations
+from peeki.call_audio import install_opus_guard
 
 log = logging.getLogger("peeki.calls")
 # Relay aspect-fills video on phones. A 9:16 track plus horizontal safe
@@ -411,6 +412,7 @@ class PeekiCall:
             VideoSource,
         )
 
+        install_opus_guard()
         transport = RelayCallTransport(
             api_key=os.environ["RELAY_AGENT_TOKEN"],
             call_id=self.call_id,
@@ -448,19 +450,25 @@ class PeekiCall:
                     )
                 )
                 tasks = [
-                    asyncio.create_task(coro)
-                    for coro in (
-                        self.send_audio(socket),
-                        self.read_transcripts(socket),
-                        self.answer_turns(),
-                        self.speak_replies(),
-                        self.send_video(source),
-                        self.update_camera(),
-                        self.done.wait(),
+                    asyncio.create_task(coro, name=name)
+                    for name, coro in (
+                        ("audio-to-stt", self.send_audio(socket)),
+                        ("stt-transcripts", self.read_transcripts(socket)),
+                        ("answer-turns", self.answer_turns()),
+                        ("speech-playout", self.speak_replies()),
+                        ("video", self.send_video(source)),
+                        ("camera-poll", self.update_camera()),
+                        ("call-ended", self.done.wait()),
                     )
                 ]
                 finished, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for task in finished:
+                    if not task.cancelled() and (error := task.exception()) is not None:
+                        # Provider exception bodies may contain private text.
+                        # Record the failing stage, not transcripts or payloads.
+                        log.warning(
+                            "Call worker %s failed (%s)", task.get_name(), type(error).__name__
+                        )
                     task.result()
                 if self.failure:
                     raise self.failure
