@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import time
+from functools import lru_cache
 from uuid import uuid4
 
 import httpx
@@ -77,13 +78,22 @@ def wrap_caption(draw, text, font, width, max_lines):
     return lines
 
 
+@lru_cache(maxsize=8)
+def call_font(size):
+    """Use a scalable Pillow fallback when the Linux system font is absent."""
+    try:
+        return ImageFont.truetype("DejaVuSans.ttf", size)
+    except OSError:
+        return ImageFont.load_default(size=size)
+
+
 def render_video(jpeg, caption, heard="", companion=None):
     """Portrait safe-area composition, not a landscape frame stretched tall."""
     canvas = Image.new("RGB", (WIDTH, HEIGHT), "#faf8f5")
     draw = ImageDraw.Draw(canvas)
-    font = ImageFont.truetype("DejaVuSans.ttf", 28)
-    small = ImageFont.truetype("DejaVuSans.ttf", 20)
-    title = ImageFont.truetype("DejaVuSans.ttf", 40)
+    font = call_font(28)
+    small = call_font(20)
+    title = call_font(40)
     heading_x = 420 if companion is not None else WIDTH // 2
     if companion is not None:
         canvas.paste(companion, AVATAR_BOX[:2], companion)
