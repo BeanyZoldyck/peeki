@@ -16,7 +16,7 @@
   const steps = [
     { label: "A little lookout", title: "First, Peeki notices.", text: "A Wi-Fi camera gives Peeki a view of your space. When something changes, it turns what it sees into a short description.", prompt: "What's on the desk?", reply: "A notebook, a coffee mug, and a small plant.", icon: "scan" },
     { label: "A memory in words", title: "Then, it remembers.", text: "Those descriptions become a searchable memory. Ask in your own words, and Peeki looks through its observations to help piece things together.", prompt: "What happened while I was away?", reply: "Someone stopped by the desk, then left a package.", icon: "book" },
-    { label: "One less thing to check", title: "And keeps you in the loop.", text: "Tell Peeki what matters. Its monitors interpret the scene and send you a message in Relay when your condition is met.", prompt: "Tell me when a package arrives.", reply: "I'll keep a little eye out for a package.", icon: "bell" },
+    { label: "One less thing to check", title: "And keeps you in the loop.", text: "Tell Peeki what matters. It watches the scene and sends you a message in Relay when it happens.", prompt: "Tell me when a package arrives.", reply: "I'll keep a little eye out for a package.", icon: "bell" },
   ];
 
   onMount(() => {
@@ -136,7 +136,7 @@
           <div class="sample-chat"><span>What happened while I was away?</span><div><Icon name="book" size={17} /><p>Someone left a package on the desk.<small>Example answer from a recorded observation</small></p></div></div>
         </article>
         <article class="feature-card monitor-card" data-reveal>
-          <span class="feature-icon"><Icon name="bell" size={23} /></span><h3>“Let me know when…”</h3><p>Set a monitor in plain language. Semantic scene matching helps Peeki recognize what you mean and notify you in Relay.</p>
+          <span class="feature-icon"><Icon name="bell" size={23} /></span><h3>“Let me know when…”</h3><p>Set a monitor in plain language. Peeki understands what you mean and messages you in Relay when it happens.</p>
           <div class="monitor-example"><span class="monitor-dot"></span><span>Tell me when a package arrives.</span><Icon name="check" size={17} /></div>
         </article>
         <article class="feature-card voice-card" data-reveal>
@@ -163,7 +163,7 @@
 
     <section class="privacy-section section-wrap" id="privacy" data-reveal>
       <div class="privacy-illustration"><Companion scene="sleeping" /></div>
-      <div><span class="kicker">A LITTLE CARE GOES A LONG WAY</span><h2>Memories in words.<br /><em>Controls in your hands.</em></h2><p>Peeki keeps descriptive text, not a permanent library of photos or video clips. Pause the camera, save a useful memory, or forget a time range from your portal.</p><p class="privacy-detail">Camera frames are processed by AI providers to describe the scene. Peeki can miss details or get things wrong; it's a companion, not a safety system.</p><details><summary>What happens to my signup email?</summary><p>We store your email address and signup time in our Neon database to send Peeki early-access updates. Signing up doesn't create an account or give access to the private portal. To request removal, reply to an early-access email. We won't display your email publicly.</p></details></div>
+      <div><span class="kicker">A LITTLE CARE GOES A LONG WAY</span><h2>Memories in words.<br /><em>Controls in your hands.</em></h2><p>Peeki keeps descriptive text, not a permanent library of photos or video clips. Pause the camera, save a useful memory, or forget a time range from your portal.</p><p class="privacy-detail">Camera frames are processed by AI providers to describe the scene. Peeki can miss details or get things wrong; it's a companion, not a safety system.</p><details><summary>What happens to my signup email?</summary><p>Your email address and signup time are kept only so we can send you Peeki early-access updates. Signing up doesn't create an account or give access to the private portal. To request removal, reply to an early-access email. We won't display your email publicly.</p></details></div>
     </section>
 
     <section class="closing section-wrap" id="early-access" data-reveal><span class="kicker">LET'S KEEP A LITTLE EYE ON THINGS</span><h2>A little more in the loop.<br /><em>A little less on your mind.</em></h2><p>Leave your email. We'll let you know when Peeki is ready to meet you.</p><div class="closing-form">{@render signupForm("closing")}</div><span class="closing-heart">♡</span></section>
