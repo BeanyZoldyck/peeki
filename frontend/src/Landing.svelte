@@ -99,7 +99,6 @@
   <header class="landing-header">
     <a class="landing-brand" href="/" aria-label="Peeki home">peeki<span>♡</span></a>
     <nav aria-label="Main navigation"><a href="#features">Little superpowers</a><a href="#how-it-works">How it works</a></nav>
-    <a class="portal-link" href="/peeki">Open your Peeki <Icon name="arrow" size={16} /></a>
   </header>
 
   <main id="main">
