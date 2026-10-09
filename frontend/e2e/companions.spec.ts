@@ -57,10 +57,14 @@ test("transparent companions inhabit each page without changing the camera", asy
 }, testInfo) => {
   const errors: string[] = [];
   const companionVideos: string[] = [];
+  const mascotUrls: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("request", (request) => {
     if (/\.(webm|mp4)(\?|$)/.test(request.url())) {
       companionVideos.push(new URL(request.url()).pathname);
+    }
+    if (new URL(request.url()).pathname === "/media/mascot.png") {
+      mascotUrls.push(request.url());
     }
   });
   await mockPortal(page);
@@ -169,6 +173,10 @@ test("transparent companions inhabit each page without changing the camera", asy
   }
   expect(errors).toEqual([]);
   expect(companionVideos).toEqual([]);
+  // The retired artwork must never be requested again; the logo needs a version
+  // so browsers and Cloudflare do not serve the old cached mascot.
+  expect(mascotUrls.length).toBeGreaterThan(0);
+  expect(mascotUrls.every((url) => url.includes("?v="))).toBe(true);
 });
 
 test("reduced motion uses transparent stills; awake monitors use the lookout", async ({

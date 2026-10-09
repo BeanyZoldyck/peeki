@@ -164,6 +164,10 @@ def create_app(settings=None):
         response.headers["Referrer-Policy"] = "same-origin"
         if request.url.path.startswith(("/api", "/internal")):
             response.headers["Cache-Control"] = "no-store"
+        elif response.headers.get("content-type", "").startswith("text/html"):
+            # The SPA shell must not be cached, or a returning visitor keeps the
+            # old hashed bundle (and the retired mascot) until the cache expires.
+            response.headers["Cache-Control"] = "no-cache"
         return response
 
     @app.exception_handler(RuntimeError)

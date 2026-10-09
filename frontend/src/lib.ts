@@ -2,6 +2,9 @@ export type View = "Today" | "Live view" | "Monitors" | "Memories" | "Messages";
 // New art must bypass browser/Cloudflare caches of the earlier rejected PNGs.
 export const companionImage = (scene: string) =>
   `/media/companions/${scene}.png?v=stills-20261009-v4`;
+// The logo is served at /media/mascot.png and is long-cached, so it needs its
+// own version too; otherwise the retired artwork keeps showing on the loading screen.
+export const mascotImage = "/media/mascot.png?v=mascot-20261009-v2";
 export interface Status {
   device_name: string;
   owner_name: string;

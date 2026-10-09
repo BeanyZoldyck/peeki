@@ -4,7 +4,7 @@
   import Mascot from "./Mascot.svelte";
   import Companion from "./Companion.svelte";
   import Modal from "./Modal.svelte";
-  import { api, post, companionImage, ApiError } from "./lib";
+  import { api, post, companionImage, mascotImage, ApiError } from "./lib";
   import type { Dashboard, Memory, Message, Status, View, Watch } from "./lib";
 
   let ready = $state(false);
@@ -288,7 +288,7 @@
 
 {#if !ready}
   <main class="welcome">
-    <img src="/media/mascot.png" alt="Peeki" width="80" />
+    <img src={mascotImage} alt="Peeki" width="80" />
     <p>Waking up your little space…</p>
   </main>
 {:else if !authenticated}
@@ -332,7 +332,7 @@
         onclick={(e) => {
           e.preventDefault();
           changeView("Today");
-        }}><img src="/media/mascot.png" alt="" /> peeki<span>✳</span></a
+        }}><img src={mascotImage} alt="" /> peeki<span>✳</span></a
       >
       <div class="nav-label">YOUR LITTLE SPACE</div>
       <nav aria-label="Main navigation">
@@ -751,7 +751,7 @@
                   >
                     {#if message.role === "assistant"}<img
                         class="message-avatar"
-                        src="/media/mascot.png"
+                        src={mascotImage}
                         alt="Peeki"
                       />{/if}
                     <div class="message">
@@ -1053,7 +1053,7 @@
 
       <footer class="page-footer">
         <span
-          ><img src="/media/mascot.png" alt="" /> Small companion. Thoughtful little memories.</span
+          ><img src={mascotImage} alt="" /> Small companion. Thoughtful little memories.</span
         ><span
           >MADE WITH A LITTLE CURIOSITY <span class="little-heart">♡</span><b
             >peeki.tech</b
