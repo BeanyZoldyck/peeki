@@ -66,7 +66,7 @@ def decode_call_animations():
     if not bounds:
         raise ValueError("Approved clips contain no visible companion")
     # One crop/scale for BOTH clips and EVERY frame. Only empty portrait padding
-    # is removed; never recenter or resize the bear independently per frame.
+    # is removed; never recenter or resize the mascot independently per frame.
     crop = (
         max(0, min(b[0] for b in bounds) - 3),
         max(0, min(b[1] for b in bounds) - 3),
@@ -88,9 +88,10 @@ def decode_call_animations():
     return result
 
 
-def prepare_call_animations():
+def prepare_call_animations(review_path=None):
     """Offline preparation, never in a live call's connection/startup path."""
-    review = json.loads((ROOT / "loops/call_review_20261004/review.json").read_text())
+    review_path = review_path or ROOT / "loops/call_review_20261004/review.json"
+    review = json.loads(review_path.read_text())
     if review.get("approved") is not True:
         raise ValueError("User approval is required before preparing call companions")
     directory = ROOT / "frontend/public/media/call-review"

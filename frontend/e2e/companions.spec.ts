@@ -54,7 +54,7 @@ async function navigate(page: Page, name: string) {
 
 test("transparent companions inhabit each page without changing the camera", async ({
   page,
-}) => {
+}, testInfo) => {
   const errors: string[] = [];
   const companionVideos: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -64,13 +64,13 @@ test("transparent companions inhabit each page without changing the camera", asy
     }
   });
   await mockPortal(page);
-  await page.goto("/");
+  await page.goto("/peeki");
   await expect(page.locator(".hero-character .mascot-video")).toHaveJSProperty(
     "complete",
     true,
   );
   await page.screenshot({
-    path: "/tmp/opencode/peeki-restored-overview.png",
+    path: testInfo.outputPath("peeki-restored-overview.png"),
     fullPage: true,
     animations: "disabled",
   });
@@ -87,7 +87,7 @@ test("transparent companions inhabit each page without changing the camera", asy
   expect(bear!.y).toBeLessThan(stage!.y);
   expect(bear!.y + bear!.height).toBeGreaterThan(stage!.y);
   await page.screenshot({
-    path: "/tmp/opencode/peeki-sleeping-desktop.png",
+    path: testInfo.outputPath("peeki-sleeping-desktop.png"),
     fullPage: true,
     animations: "disabled",
   });
@@ -101,7 +101,7 @@ test("transparent companions inhabit each page without changing the camera", asy
     true,
   );
   await page.screenshot({
-    path: "/tmp/opencode/peeki-memories-desktop.png",
+    path: testInfo.outputPath("peeki-memories-desktop.png"),
     fullPage: true,
     animations: "disabled",
   });
@@ -114,7 +114,7 @@ test("transparent companions inhabit each page without changing the camera", asy
     page.locator(".chat-still [data-scene='greeting']"),
   ).toBeVisible();
   await page.screenshot({
-    path: "/tmp/opencode/peeki-messages-desktop.png",
+    path: testInfo.outputPath("peeki-messages-desktop.png"),
     fullPage: true,
     animations: "disabled",
   });
@@ -130,7 +130,7 @@ test("transparent companions inhabit each page without changing the camera", asy
   await page.getByRole("button", { name: "Send message" }).click();
   await expect(page.locator(".typing-indicator img")).toHaveAttribute(
     "src",
-    "/media/companions/thinking.png?v=stills-20261004-v3",
+    "/media/companions/thinking.png?v=stills-20261009-v4",
   );
   finishReply();
   await expect(page.locator(".typing-indicator")).toHaveCount(0);
@@ -140,7 +140,7 @@ test("transparent companions inhabit each page without changing the camera", asy
   ).toBeVisible();
   await expect(page.locator(".setup-companion")).toHaveCount(0);
   await page.screenshot({
-    path: "/tmp/opencode/peeki-setup-desktop.png",
+    path: testInfo.outputPath("peeki-setup-desktop.png"),
     fullPage: true,
     animations: "disabled",
   });
@@ -161,7 +161,7 @@ test("transparent companions inhabit each page without changing the camera", asy
     ).toBe(true);
     if (name === "Live view" || name === "Memories") {
       await page.screenshot({
-        path: `/tmp/opencode/peeki-${name === "Live view" ? "sleeping" : "memories"}-mobile.png`,
+        path: testInfo.outputPath(`peeki-${name === "Live view" ? "sleeping" : "memories"}-mobile.png`),
         fullPage: true,
         animations: "disabled",
       });
@@ -176,10 +176,10 @@ test("reduced motion uses transparent stills; awake monitors use the lookout", a
 }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await mockPortal(page, true);
-  await page.goto("/");
+  await page.goto("/peeki");
   await expect(page.locator(".hero-character .mascot-video")).toHaveAttribute(
     "src",
-    "/media/companions/original.png?v=stills-20261004-v3",
+    "/media/companions/original.png?v=stills-20261009-v4",
   );
   await expect(page.locator(".hero-page-companion")).toHaveCount(0);
   await navigate(page, "Monitors");
@@ -208,7 +208,7 @@ test("an expired event-stream session returns to login without endless retries",
       json: { detail: "Unlock your Peeki portal first" },
     });
   });
-  await page.goto("/");
+  await page.goto("/peeki");
   await expect(page.locator(".login-card")).toBeVisible();
   await expect(
     page.getByText("Your session expired. Unlock your Peeki portal again."),
@@ -216,14 +216,14 @@ test("an expired event-stream session returns to login without endless retries",
   expect(eventRequests).toBe(1);
 });
 
-test("login keeps the original mascot and layout", async ({ page }) => {
+test("login keeps the original mascot and layout", async ({ page }, testInfo) => {
   await page.route("**/api/session", (route) =>
     route.fulfill({ json: { authenticated: false, configured: true } }),
   );
-  await page.goto("/");
+  await page.goto("/peeki");
   await expect(page.locator(".login-card .mascot-video")).toHaveAttribute(
     "src",
-    "/media/companions/original.png?v=stills-20261004-v3",
+    "/media/companions/original.png?v=stills-20261009-v4",
   );
   await expect(page.locator(".login-card .mascot-video")).toHaveJSProperty(
     "complete",
@@ -231,7 +231,7 @@ test("login keeps the original mascot and layout", async ({ page }) => {
   );
   await expect(page.locator(".login-companion, video")).toHaveCount(0);
   await page.screenshot({
-    path: "/tmp/opencode/peeki-restored-login.png",
+    path: testInfo.outputPath("peeki-restored-login.png"),
     fullPage: true,
     animations: "disabled",
   });

@@ -270,7 +270,7 @@ class PeekiAgent:
                 [
                     {
                         "role": "user",
-                        "content": "Introduce yourself as Peeki, a playful little camera bear, to your owner in one short sentence.",
+                        "content": "Introduce yourself as Peeki, a playful little camera companion, to your owner in one short sentence.",
                     }
                 ]
             )

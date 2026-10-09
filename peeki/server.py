@@ -4,15 +4,18 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import secrets
 import struct
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
+import asyncpg
 from fastapi import (
     Depends,
     FastAPI,
@@ -25,7 +28,7 @@ from fastapi import (
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from peeki.config import ROOT, Settings
 from peeki.db import utcnow
@@ -34,6 +37,35 @@ from peeki.runtime import Runtime, timestamp
 
 class Login(BaseModel):
     password: str = Field(max_length=256)
+
+
+class WaitlistSignup(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    consent: Literal[True]
+    website: str = Field(default="", max_length=500)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value):
+        value = value.strip().lower()
+        local, separator, domain = value.rpartition("@")
+        labels = domain.split(".")
+        if (
+            not separator
+            or not re.fullmatch(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}", local)
+            or local.startswith(".")
+            or local.endswith(".")
+            or ".." in local
+            or len(domain) > 253
+            or len(labels) < 2
+            or any(
+                not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in labels
+            )
+            or not re.fullmatch(r"[a-z]{2,63}", labels[-1])
+        ):
+            raise ValueError("Enter a valid email address")
+        return value
 
 
 class Chat(BaseModel):
@@ -92,6 +124,9 @@ def create_app(settings=None):
 
     app = FastAPI(title="Peeki", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.runtime = runtime
+    # A bounded, process-local throttle for the public form. Do not trust
+    # forwarded IP headers or retain visitor IPs behind the local tunnel.
+    signup_attempts = deque(maxlen=30)
 
     def bearer(request, expected):
         if not expected:
@@ -151,6 +186,32 @@ def create_app(settings=None):
             ),
             "configured": bool(settings.portal_password),
         }
+
+    @app.post("/api/waitlist")
+    async def join_waitlist(body: WaitlistSignup):
+        now = time.monotonic()
+        while signup_attempts and signup_attempts[0] <= now - 60:
+            signup_attempts.popleft()
+        if len(signup_attempts) >= 30:
+            raise HTTPException(429, "Please try again in a minute.", headers={"Retry-After": "60"})
+        signup_attempts.append(now)
+        if body.website:
+            return {"ok": True}
+        if runtime.db.pool is None:
+            raise HTTPException(503, "Signups are temporarily unavailable. Please try again soon.")
+        try:
+            await runtime.db.ready().execute(
+                "INSERT INTO waitlist_signups(email) VALUES($1) ON CONFLICT(email) DO NOTHING",
+                body.email,
+            )
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):
+            # Never expose/log emails, SQL, or provider exception payloads.
+            logging.getLogger(__name__).warning("Waitlist persistence unavailable")
+            raise HTTPException(
+                503, "Signups are temporarily unavailable. Please try again soon."
+            ) from None
+        # Identical response for new and existing addresses prevents enumeration.
+        return {"ok": True}
 
     @app.post("/api/session")
     async def login(body: Login, request: Request, response: Response):
@@ -499,6 +560,11 @@ def create_app(settings=None):
 
     dist = ROOT / "frontend/dist"
     if dist.is_dir():
+        @app.get("/peeki", include_in_schema=False)
+        @app.get("/peeki/", include_in_schema=False)
+        async def portal_page():
+            return FileResponse(dist / "index.html", headers={"Cache-Control": "no-cache"})
+
         app.mount("/", StaticFiles(directory=dist, html=True), name="portal")
     else:
 

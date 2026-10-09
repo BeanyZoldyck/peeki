@@ -10,7 +10,7 @@
   <img
     class="mascot-video"
     src={companionImage("original")}
-    alt="Peeki, your little bear companion"
+    alt="Peeki, your little companion"
   />
   {#if mood === "thinking" || mood === "recalling"}
     <div class="thought-bubble" aria-hidden="true"><i></i><i></i><i></i></div>

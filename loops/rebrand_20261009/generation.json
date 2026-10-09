@@ -1,0 +1,56 @@
+{
+  "cap_usd": 8.0,
+  "reserved_usd": 1.72,
+  "source": "mascot2.png (new original character)",
+  "supersedes": "mascot.png (retired for GTM/copyright reasons)",
+  "pricing_source": "https://docs.x.ai/developers/models",
+  "submissions": {
+    "hero:image": {
+      "reserved_usd": 0.12,
+      "status": "done",
+      "model": "grok-imagine-image-2.0",
+      "review": "pending"
+    },
+    "sleeping:image": {
+      "reserved_usd": 0.12,
+      "status": "done",
+      "model": "grok-imagine-image-2.0",
+      "review": "manually inspected before publication"
+    },
+    "remembering:image": {
+      "reserved_usd": 0.12,
+      "status": "done",
+      "model": "grok-imagine-image-2.0",
+      "review": "manually inspected before publication"
+    },
+    "watching:image": {
+      "reserved_usd": 0.12,
+      "status": "done",
+      "model": "grok-imagine-image-2.0",
+      "review": "manually inspected before publication"
+    },
+    "greeting:image": {
+      "reserved_usd": 0.12,
+      "status": "done",
+      "model": "grok-imagine-image-2.0",
+      "review": "manually inspected before publication"
+    },
+    "thinking:image": {
+      "reserved_usd": 0.12,
+      "status": "done",
+      "model": "grok-imagine-image-2.0",
+      "review": "manually inspected before publication"
+    },
+    "talking:video": {
+      "reserved_usd": 0.5,
+      "status": "done",
+      "request_id": "80d56c57-4624-9f6e-b3a6-76394d9833c1"
+    },
+    "listening:video": {
+      "reserved_usd": 0.5,
+      "status": "done",
+      "request_id": "9a7fc282-df30-9730-9288-c76fbb4bd195"
+    }
+  },
+  "note": "Conservative reservation, not an invoice. No automatic paid retries."
+}

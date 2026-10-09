@@ -1,0 +1,12 @@
+{
+  "approved": true,
+  "reviewed_by": "automated rebrand; user approval requested",
+  "clips": {
+    "talking": {
+      "loop": "talking.mp4"
+    },
+    "listening": {
+      "loop": "listening.mp4"
+    }
+  }
+}

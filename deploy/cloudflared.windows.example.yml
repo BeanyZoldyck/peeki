@@ -1,0 +1,11 @@
+# Copy to  C:\Users\<you>\.cloudflared\config.yml  after creating/reusing the tunnel.
+# Replace the tunnel UUID and the credentials path. Use forward slashes or doubled
+# backslashes; YAML treats a single backslash as an escape character.
+tunnel: REPLACE_WITH_TUNNEL_UUID
+credentials-file: C:/Users/<you>/.cloudflared/REPLACE_WITH_TUNNEL_UUID.json
+ingress:
+  - hostname: peeki.tech
+    service: http://127.0.0.1:8000
+  - hostname: www.peeki.tech
+    service: http://127.0.0.1:8000
+  - service: http_status:404

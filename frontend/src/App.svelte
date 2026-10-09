@@ -298,7 +298,7 @@
       <Mascot large />
       <div class="eyebrow">A LITTLE EYE ON THINGS</div>
       <h1>Your little space.</h1>
-      <p>A camera with a curious mind.<br />And a little bear who remembers.</p>
+      <p>A camera with a curious mind.<br />And a little friend who remembers.</p>
       <form onsubmit={unlock}>
         <label for="password">Portal password</label>
         <div class="password-field">
@@ -1053,7 +1053,7 @@
 
       <footer class="page-footer">
         <span
-          ><img src="/media/mascot.png" alt="" /> Small bear. Thoughtful little memories.</span
+          ><img src="/media/mascot.png" alt="" /> Small companion. Thoughtful little memories.</span
         ><span
           >MADE WITH A LITTLE CURIOSITY <span class="little-heart">♡</span><b
             >peeki.tech</b

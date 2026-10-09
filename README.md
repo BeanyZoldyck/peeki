@@ -1,12 +1,12 @@
 # Peeki ♡
 
 <p align="center">
-  <img src="mascot.png" alt="Peeki — a little cream-colored bear with a camera dot on its belly" width="180">
+  <img src="mascot.png" alt="Peeki — a little lavender-purple companion with a camera dot on its belly" width="180">
 </p>
 
 <p align="center"><strong>See → describe → remember → converse → notify.</strong></p>
 
-A Wi-Fi camera bear with a visual memory. **ESP32 → server → Grok → Neon → Relay.**
+A Wi-Fi camera companion with a visual memory. **ESP32 → server → Grok → Neon → Relay.**
 The Svelte portal and API share **peeki.tech**. [PRD.md](PRD.md) is the current scope.
 
 ## Run locally
@@ -35,7 +35,8 @@ From the repository root:
 uv run uvicorn peeki.server:app --host 127.0.0.1 --port 8000
 ```
 
-Open **http://127.0.0.1:8000** and unlock using `PEEKI_PORTAL_PASSWORD`.
+Open **http://127.0.0.1:8000** for the public Peeki interest page. The private
+portal is at **http://127.0.0.1:8000/peeki**; unlock using `PEEKI_PORTAL_PASSWORD`.
 The portal starts without Neon and shows connection setup; data features require
 the database. Ordered migrations apply transactionally at server startup. Restart
 after editing `.env.local` (the retry loop reconnects using the loaded configuration).
@@ -49,6 +50,33 @@ uv run agent.py
 **Run exactly one Relay bot process.** Stop the older `agent.py` instance before
 starting the new one. The existing `owner.json` pairs the owner's Relay chat.
 Other chats cannot access this single-owner camera's memories.
+
+### Early-access signups
+
+The public landing page posts consented emails to `/api/waitlist`. Migration
+`004_waitlist.sql` creates `waitlist_signups` in the same Neon database at startup.
+Emails are trimmed, lowercased, and deduplicated; rows include signup time, source,
+and consent version. The endpoint never lists addresses or reveals whether an
+address already signed up. A honeypot and a bounded process-local limit of 30
+submissions per minute reduce basic spam; use Cloudflare rate limiting for stronger
+protection. A disconnected database shows a retry message, never a false success.
+This collects a waitlist only; it does not create accounts or send emails.
+
+Review signups privately in the Neon SQL editor:
+
+```sql
+SELECT email, created_at FROM waitlist_signups ORDER BY created_at DESC;
+```
+
+To honor a removal request, delete the corresponding normalized address in Neon.
+Waitlist emails are separate from the camera's visual memories.
+
+Windows uses the same static frontend build and Python server, without a Node
+production server or Linux services. In PowerShell, build from `frontend` with
+`npm install` and `npm run build`, return to the repository root, then run
+`uv run python scripts/run.py --tunnel`. Restart your existing server after pulling
+the migration; do not start a second agent process. The existing tunnel still
+points to port 8000 and serves both `/` and `/peeki`.
 
 ### Relay voice calls
 
@@ -116,7 +144,8 @@ local server. No inbound router ports or ESP32-to-laptop LAN connectivity is nee
    cloudflared tunnel run peeki
    ```
 
-6. Open **https://peeki.tech**. Portal assets, API requests, JPEG preview, and events
+6. Open **https://peeki.tech** for the public interest page, or
+    **https://peeki.tech/peeki** for the owner portal. Assets, API requests, JPEG preview, and events
    all use this origin. Configure Cloudflare to bypass caching for `/api/*` and
    `/internal/*` and avoid browser challenges on device endpoints. Application
    tokens still protect device/agent APIs; the owner password protects the portal.
@@ -328,35 +357,30 @@ an explicit error rather than acknowledging an incomplete recovery.
 
 ### Page companions
 
-All portal mascots are **static pictures**, with no mascot video playback.
-Sleeping rests at the paused camera bezel, reading sits on the Memories shelf,
-the lookout accompanies Monitors, and greeting/thinking pictures appear in chat.
-Overview, login, chat headers and Settings retain their original layout; the
-original hero/login reference frame is used rather than replacing it with a new pose.
-Five fresh reference-based stills were generated with `grok-imagine-image-2.0`
-and inspected at full resolution before publication. Images use transparent
-backgrounds and contain scaling to preserve their proportions. No generation
-runs from the portal.
+All mascot art is generated from **`mascot2.png`**, the original lavender-purple
+character. The earlier `mascot.png` bear was retired for GTM/copyright reasons
+and is no longer used by any published asset. `loops/08_rebrand_mascot.py`
+regenerates every published mascot asset from that reference and stages work so
+nothing is published before review:
 
-`PYTHONPATH=. uv run python loops/04_page_companions.py` resumes existing assets
-and saved video jobs. Its persistent `loops/companions/generation.json` reserves
-cost before submission, caps reservations at $3, and refuses paid retries. This
-initial batch reserved $1.50 conservatively. One controlled retry reserved $0.80
-more, followed by $0.60 for the final five stills, for $2.90 total; that is a
-conservative budget estimate, not an invoice.
-Generation uses the backend's xAI key only. Do not delete the ledger to rerun.
-`loops/06_still_poses.py` separates still generation from manual publication.
-The animation generation scripts and rejected clips are retained as historical work, not
-part of the portal. No further page-companion generation is planned. There is no approved video
-allowlist or runtime video-loading logic in the mascot components.
+- `poses` generates the hero portrait and the five pose stills.
+- `videos` generates the talking/listening call clips from the hero frame.
+- `publish` cuts out the transparent stills, writes the hero `original.png`, the
+  `/media/mascot.png` logo, favicons/PWA icons, and the call loops + sprite atlases.
+- `legacy` refreshes the `/media/*.mp4` loops and strip artifacts so no retired
+  artwork stays reachable.
 
-New call-only loops requested separately are in `loops/call_review_20261004/`,
-generated by `loops/07_call_review.py` with `grok-imagine-image-2.0` and
-`grok-imagine-video-1.5-lite`. The seven-second sources are blended over 0.5s
-into approximately 6.54s silent portrait loops. The standalone review page is
-`/media/call-review/index.html`. The user approved both, and they are now enabled
-only on the call screen, separate from the camera and caption boxes. This batch has a separate
-$1.20 reservation cap and does not reset or overwrite earlier generation ledgers.
+The persistent `loops/rebrand_20261009/generation.json` reserves cost before
+submission and refuses paid retries; the reserved amount is a conservative
+estimate, not an invoice. Generation uses the backend's xAI key only.
+Page companions remain static pictures, with no mascot video playback. Sleeping
+rests at the paused camera bezel, reading sits on the Memories shelf, the lookout
+accompanies Monitors, and greeting/thinking pictures appear in chat. The call
+screen uses the two approved `grok-imagine-video-1.5-lite` clips (seven-second
+sources blended over 0.5s into approximately 6.54s silent portrait loops). The
+standalone review page is `/media/call-review/index.html`. Earlier
+`loops/04_page_companions.py`/`loops/06_still_poses.py` runs and the rejected
+clips are retained as historical work, not part of the portal.
 
 `npx playwright test e2e/companions.spec.ts` in `frontend/` checks the page
 placements, absence of video requests, chat thinking state, reduced motion and mobile

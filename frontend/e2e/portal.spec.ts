@@ -9,10 +9,10 @@ const password =
 
 test("portal login, watches, navigation and responsive layout", async ({
   page,
-}) => {
+}, testInfo) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto("/");
+  await page.goto("/peeki");
   await page.getByLabel("Portal password").fill(password!);
   await page.getByRole("button", { name: "Come on in" }).click();
   await expect(
@@ -21,7 +21,7 @@ test("portal login, watches, navigation and responsive layout", async ({
   await expect(page.locator("video")).toHaveCount(0);
   await expect(page.locator(".hero-character .mascot-video")).toBeVisible();
   await page.screenshot({
-    path: "/tmp/opencode/peeki-desktop.png",
+    path: testInfo.outputPath("peeki-desktop.png"),
     fullPage: true,
     animations: "disabled",
   });
@@ -66,7 +66,7 @@ test("portal login, watches, navigation and responsive layout", async ({
     .click();
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({
-    path: "/tmp/opencode/peeki-mobile.png",
+    path: testInfo.outputPath("peeki-mobile.png"),
     fullPage: true,
     animations: "disabled",
   });

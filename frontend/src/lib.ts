@@ -1,7 +1,7 @@
 export type View = "Today" | "Live view" | "Monitors" | "Memories" | "Messages";
 // New art must bypass browser/Cloudflare caches of the earlier rejected PNGs.
 export const companionImage = (scene: string) =>
-  `/media/companions/${scene}.png?v=stills-20261004-v3`;
+  `/media/companions/${scene}.png?v=stills-20261009-v4`;
 export interface Status {
   device_name: string;
   owner_name: string;

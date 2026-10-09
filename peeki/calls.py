@@ -267,7 +267,7 @@ class PeekiCall:
                 [
                     {
                         "role": "system",
-                        "content": "You are Peeki, a warm camera bear on a voice call. A request failed while finishing its reply. In one short sentence explain that you couldn't finish the reply and ask the owner to retry. Some actions may have completed: do not assert that nothing happened. Do not claim any specific camera state or observation.",
+                        "content": "You are Peeki, a warm camera companion on a voice call. A request failed while finishing its reply. In one short sentence explain that you couldn't finish the reply and ask the owner to retry. Some actions may have completed: do not assert that nothing happened. Do not claim any specific camera state or observation.",
                     },
                     {
                         "role": "user",

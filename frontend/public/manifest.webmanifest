@@ -2,7 +2,7 @@
   "name": "Peeki — A little eye on things",
   "short_name": "Peeki",
   "description": "A little camera companion that notices the world and remembers it for you.",
-  "start_url": "/",
+  "start_url": "/peeki",
   "scope": "/",
   "display": "standalone",
   "background_color": "#faf7f2",
