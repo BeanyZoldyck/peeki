@@ -116,6 +116,51 @@ retention policy. Transcript processing is serial, and uncertain sends reuse
 the same reply/tool request IDs. In-memory pending speech is canceled on hangup,
 not replayed after restart. Actions already completed cannot be undone by hanging up.
 
+### Peeki reaches out
+
+- **Peeki calls you.** “Call me when someone's at the door” creates a watch with
+  `call_me=true`. A match texts the alert and rings the owner over Relay. Peeki
+  joins while ringing, waits for you to pick up, then says why it called with the
+  live camera on screen. “Call me” in chat, or **Call my phone** in portal
+  Settings, rings you directly. Calls are durable `call` jobs. Peeki never rings
+  about anything older than three minutes, and while you're already on a call it
+  says the alert out loud instead.
+- **Alert cards.** Watch alerts arrive as Relay rich cards with the snapshot and
+  **Show me / Flash light / Call me / Pause this watch** buttons. Taps reach the
+  brain by button id, not label. If Relay refuses the card (for example, an
+  unreachable picture link), the alert is sent again as plain text.
+- **Voice memos.** Alerts also arrive as voice memos in Peeki's voice, except on
+  live calls and `call_me` watches. Set `PEEKI_VOICE_ALERTS=0` to turn them off.
+- **Daily recap.** “Send me today's recap” sends a short summary plus a swipeable
+  carousel of up to ten memories, each with a **Save this** button. Set
+  `PEEKI_DIGEST_TIME=21:00` for an automatic recap once per local day.
+- **Photos on request.** “Send me a picture” uploads a fresh frame into the
+  Relay chat, where Relay keeps it like any other chat image.
+- **Activity.** The Relay chat header shows 👀 *Taking a look* / 📖 *Remembering*
+  while those tools run.
+
+### Snapshots (opt-in)
+
+Snapshots are off by default. Turn them on with **Keep little pictures** in portal
+Settings or by asking Peeki. Each new memory then keeps a 480 px JPEG for
+`PEEKI_SNAPSHOT_HOURS` (default 24). Turning snapshots off deletes every kept
+picture immediately, and forgetting memories deletes their pictures with them.
+The portal loads pictures behind the owner session. Relay cards use signed links
+(`/api/snapshots/<id>.jpg?expires=…&signature=…`, signed with the agent token)
+that expire with the picture. Anyone holding such a link can open it until then.
+Relay may keep its own copy of a card image.
+
+### Voice model
+
+`PEEKI_CALL_TTS_MODEL` selects the ElevenLabs model for calls and voice memos.
+The Goofy Cartoon Kid professional clone is fine-tuned for `eleven_multilingual_v2`
+(default), `eleven_v4` and `eleven_v4_turbo`, so the voice ID never changes.
+v4 accepts only Stability and Similarity; Style, Speed and Speaker Boost apply to
+v2 only. In one measured line, first audio arrived after 827 ms on v2 and 302 ms
+on `eleven_v4_turbo`. v4 follows the source recording more literally, so listen
+before switching. `PEEKI_CALL_VAD_SECONDS` (default 0.8) sets how much silence
+ends your turn on a call.
+
 For frontend development, run `npm run dev` in `frontend/`. Vite proxies `/api`
 and `/media` to port 8000. The production build requires no separate Node server.
 

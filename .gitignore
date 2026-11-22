@@ -27,3 +27,6 @@ loops/call_review_20261004/talking_frames
 tests
 artifacts
 stitch_call_to_action_showcase.zip
+# Demo captures and downloads at the root (demo/build.sh reads call/text/notif.mp4).
+/*.mp4
+/*.zip

@@ -4,7 +4,14 @@
   import Mascot from "./Mascot.svelte";
   import Companion from "./Companion.svelte";
   import Modal from "./Modal.svelte";
-  import { api, post, companionImage, mascotImage, ApiError } from "./lib";
+  import {
+    api,
+    post,
+    companionImage,
+    mascotImage,
+    snapshotImage,
+    ApiError,
+  } from "./lib";
   import type { Dashboard, Memory, Message, Status, View, Watch } from "./lib";
 
   let ready = $state(false);
@@ -212,6 +219,28 @@
       await action("set_camera", { enabled: !status?.camera_enabled });
       await refresh();
       feedVersion++;
+    } catch (e) {
+      error = (e as Error).message;
+    }
+  }
+  async function toggleSnapshots() {
+    try {
+      const enabled = !status?.snapshots_enabled;
+      await action("set_snapshots", { enabled });
+      notify(
+        enabled
+          ? "Peeki will keep little pictures that expire on their own."
+          : "Pictures off. Every kept picture was deleted.",
+      );
+      await refresh();
+    } catch (e) {
+      error = (e as Error).message;
+    }
+  }
+  async function callMe() {
+    try {
+      await action("call_owner", { reason: "The owner tapped Call my phone in the portal" });
+      notify("Peeki is ringing your phone in Relay.");
     } catch (e) {
       error = (e as Error).message;
     }
@@ -923,14 +952,21 @@
               <h3>{watch.instruction}</h3>
               <p>
                 {watch.enabled
-                  ? "Peeki will text you when this happens."
+                  ? watch.call_me
+                    ? "Peeki will text and call you when this happens."
+                    : "Peeki will text you when this happens."
                   : "Resting for now. Your memories stay."}
               </p>
               <div class="watch-bottom">
                 <span class="pill" class:live={watch.enabled}
                   >{watch.enabled ? "WATCHING" : "PAUSED"}</span
-                ><span class="subtle small"
-                  ><Icon name="bell" size={13} /> Relay notification</span
+                ><span class="subtle small watch-extras"
+                  >{#if watch.call_me}<span
+                      ><Icon name="phone" size={13} /> Calls you</span
+                    >{/if}{#if watch.flash_light}<span
+                      ><Icon name="sparkles" size={13} /> Flashes</span
+                    >{/if}<span><Icon name="bell" size={13} /> Relay card</span
+                  ></span
                 >
               </div>
             </article>{/each}
@@ -1039,6 +1075,16 @@
                       /></button
                     >
                   </div>
+                  {#if memory.has_snapshot}<button
+                      class="memory-snapshot"
+                      aria-label="Open this memory and its picture"
+                      onclick={() => openMemory(memory.id)}
+                      ><img
+                        src={snapshotImage(memory.id)}
+                        alt=""
+                        loading="lazy"
+                      /></button
+                    >{/if}
                   <p>{memory.description}</p>
                   {#if memory.change_description}<div class="change-note">
                       <Icon
@@ -1127,12 +1173,35 @@
       <strong>peeki.tech</strong> through Cloudflare Tunnel. Camera and agent have
       their own access tokens.
     </p>
+    <div class="settings-toggle">
+      <div>
+        <strong><Icon name="image" size={15} /> Keep little pictures</strong>
+        <span class="subtle small"
+          >Each new memory keeps a small snapshot for {status?.snapshot_hours ??
+            24} hours, shown here and on Relay alerts. Turning this off deletes them
+          all.</span
+        >
+      </div>
+      <button
+        class="toggle"
+        class:on={status?.snapshots_enabled}
+        role="switch"
+        aria-checked={!!status?.snapshots_enabled}
+        aria-label="Keep snapshot pictures"
+        disabled={!status?.database_connected}
+        onclick={toggleSnapshots}><span></span></button
+      >
+    </div>
     <div class="settings-actions">
       <button class="button secondary" onclick={toggleCamera}
         ><Icon
           name={status?.camera_enabled ? "pause" : "play"}
           size={16}
         />{status?.camera_enabled ? "Pause capture" : "Resume capture"}</button
+      ><button
+        class="button secondary"
+        disabled={!status?.relay_connected}
+        onclick={callMe}><Icon name="phone" size={16} /> Call my phone</button
       ><button
         class="text-button"
         onclick={async () => {
@@ -1144,8 +1213,10 @@
       >
     </div>
     <p class="small subtle">
-      Text logs are stored. Images and video clips are not. Ask Peeki to “forget
-      today” to remove memories.
+      Text logs are stored. {status?.snapshots_enabled
+        ? "Small pictures expire on their own."
+        : "Images are not."} Video clips never are. Ask Peeki to “forget today” to
+      remove memories and their pictures.
     </p>
   </Modal>
 {/if}
@@ -1162,6 +1233,11 @@
         selectedMemory.observed_at,
       )}</span
     >
+    {#if selectedMemory.has_snapshot}<img
+        class="memory-picture"
+        src={snapshotImage(selectedMemory.id)}
+        alt="What Peeki saw at this moment"
+      />{/if}
     <p class="memory-detail">{selectedMemory.description}</p>
     {#if selectedMemory.change_description}<p class="change-note">
         {selectedMemory.change_description}
@@ -1173,7 +1249,11 @@
         size={16}
       />{selectedMemory.saved ? "Tucked away" : "Keep this memory"}</button
     >
-    <p class="subtle small">A text memory. No image or clip was retained.</p>
+    <p class="subtle small">
+      {selectedMemory.has_snapshot
+        ? `A text memory with a small picture that expires within ${status?.snapshot_hours ?? 24} hours.`
+        : "A text memory. No image or clip was retained."}
+    </p>
   </Modal>
 {/if}
 {#if toast}<div class="toast" role="status">

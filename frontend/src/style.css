@@ -1555,6 +1555,17 @@ nav button.active {
 .watch-bottom .small {
   font-size: 9px;
 }
+.watch-extras {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.watch-extras > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
 .toggle {
   width: 36px;
   height: 21px;
@@ -1716,6 +1727,30 @@ nav button.active {
 .timeline-card > p {
   font-size: 12px;
   margin-top: 12px;
+}
+.memory-snapshot {
+  display: block;
+  margin-top: 12px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: zoom-in;
+}
+.memory-snapshot img {
+  display: block;
+  width: 180px;
+  max-width: 100%;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+  border-radius: 9px;
+  border: 1px solid #eee2d6;
+}
+.modal .memory-picture {
+  display: block;
+  width: 100%;
+  margin-top: 18px;
+  border-radius: 12px;
+  border: 1px solid #eee2d6;
 }
 .timeline-card .moment-top .small {
   font-size: 9px;
@@ -1880,9 +1915,36 @@ dialog::backdrop {
 }
 .settings-actions {
   display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
   align-items: center;
   justify-content: space-between;
   margin: 23px 0 18px;
+}
+.settings-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  margin-top: 20px;
+  padding: 14px 16px;
+  border: 1px solid #eee2d6;
+  border-radius: 12px;
+  background: #fffdf9;
+}
+.settings-toggle strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.settings-toggle .toggle {
+  flex-shrink: 0;
+}
+.settings-toggle .small {
+  display: block;
+  margin-top: 4px;
+  line-height: 1.5;
 }
 .modal .memory-detail {
   font-size: 14px;

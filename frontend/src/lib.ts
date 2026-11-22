@@ -22,6 +22,8 @@ export interface Status {
   relay_connected: boolean;
   last_error: string;
   revision: number;
+  snapshots_enabled: boolean;
+  snapshot_hours: number;
 }
 export interface Watch {
   id: string;
@@ -29,6 +31,8 @@ export interface Watch {
   enabled: boolean;
   keywords: string[];
   active: boolean;
+  flash_light: boolean;
+  call_me: boolean;
 }
 export interface Memory {
   id: string;
@@ -38,8 +42,11 @@ export interface Memory {
   previous_observed_at: string | null;
   kind: string;
   saved: boolean;
+  has_snapshot?: boolean;
   metadata: { elapsed_seconds?: number };
 }
+export const snapshotImage = (id: string) =>
+  `/api/observations/${id}/snapshot.jpg`;
 export interface Message {
   role: "user" | "assistant";
   content: string;

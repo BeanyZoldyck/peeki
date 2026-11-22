@@ -32,6 +32,8 @@
     Menu,
     ArrowRight,
     SlidersHorizontal,
+    Phone,
+    Image,
   } from "lucide-svelte";
   let {
     name,
@@ -65,6 +67,8 @@
     check: Check,
     clock: Clock3,
     bell: Bell,
+    phone: Phone,
+    image: Image,
     leaf: Leaf,
     cpu: Cpu,
     heart: Heart,
