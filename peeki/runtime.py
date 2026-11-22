@@ -3,13 +3,18 @@ import contextlib
 import logging
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from zoneinfo import ZoneInfo
 
 from peeki.brain import respond
 from peeki.db import Database, public, utcnow
+from peeki.snapshots import thumbnail
 from peeki.tool_args import validate
 from peeki.vision import Frame, Grok, decode_jpeg, difference
+
+# Every job kind whose payload can quote an observation or alert the owner about one.
+ALERT_KINDS = ("notify", "call")
 
 log = logging.getLogger("peeki")
 
@@ -35,6 +40,8 @@ class Runtime:
         self.last_attempt = 0.0
         self.live_until = 0.0
         self.camera_enabled = True
+        self.snapshots_enabled = False
+        self.last_housekeeping = 0.0
         self.processing = False
         self.last_error = ""
         self.received_frames = 0
@@ -105,6 +112,9 @@ class Runtime:
                 self.privacy_epoch = await self.db.pool.fetchval(
                     "SELECT memory_epoch FROM devices WHERE id=$1", self.settings.device_id
                 )
+                self.snapshots_enabled = await self.db.pool.fetchval(
+                    "SELECT snapshots_enabled FROM devices WHERE id=$1", self.settings.device_id
+                )
         except Exception as exc:
             log.warning("Database startup failed (%s)", type(exc).__name__)
             await self.db.close()
@@ -151,7 +161,13 @@ class Runtime:
             "last_error": self.last_error,
             "revision": self.revision,
             "recording": False,
-            "memory_policy": "General visual logs · no clips or images saved",
+            "snapshots_enabled": self.snapshots_enabled,
+            "snapshot_hours": self.settings.snapshot_hours,
+            "memory_policy": (
+                f"General visual logs · snapshots expire after {self.settings.snapshot_hours:g} h"
+                if self.snapshots_enabled
+                else "General visual logs · no clips or images saved"
+            ),
         }
 
     def device_config(self):
@@ -207,6 +223,8 @@ class Runtime:
                     await asyncio.sleep(10)
                     await self.connect_db()
                     continue
+                if time.monotonic() - self.last_housekeeping >= 60:
+                    await self.housekeeping()
                 frame = self.frame
                 if (
                     self.camera_enabled
@@ -232,6 +250,32 @@ class Runtime:
                 log.warning("Visual logging failed (%s)", type(exc).__name__)
                 await asyncio.sleep(5)
             await asyncio.sleep(0.5)
+
+    async def housekeeping(self):
+        self.last_housekeeping = time.monotonic()
+        pool = self.db.ready()
+        await pool.execute("DELETE FROM snapshots WHERE expires_at <= now()")
+        if not self.settings.digest_time:
+            return
+        now = datetime.now(ZoneInfo(self.settings.timezone))
+        hour, minute = (int(part) for part in self.settings.digest_time.split(":"))
+        if (now.hour, now.minute) < (hour, minute):
+            return
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        # The date in the dedupe key sends at most one scheduled recap per local day.
+        await self.db.enqueue(
+            "digest",
+            f"digest:{start.date().isoformat()}",
+            {"start": start.isoformat(), "end": now.isoformat(), "scheduled": True},
+        )
+
+    async def snapshot(self, observation_id):
+        return await self.db.ready().fetchval(
+            """SELECT s.jpeg FROM snapshots s JOIN observations o ON o.id=s.observation_id
+            WHERE s.observation_id=$1 AND o.device_id=$2 AND s.expires_at > now()""",
+            observation_id,
+            self.settings.device_id,
+        )
 
     async def analyze(self, frame, question=None):
         async with self.camera_lock:
@@ -263,6 +307,11 @@ class Runtime:
                     )
                 observation_id = uuid4()
                 flash_requests = []
+                picture = (
+                    await asyncio.to_thread(thumbnail, frame.jpeg)
+                    if self.snapshots_enabled
+                    else None
+                )
                 async with self.db.pool.acquire() as conn:
                     async with conn.transaction():
                         await conn.execute(
@@ -289,6 +338,16 @@ class Runtime:
                                 "prompt_version": 1,
                             },
                         )
+                        # Snapshots may have been switched off while this frame was analyzed.
+                        if picture and not self.snapshots_enabled:
+                            picture = None
+                        if picture:
+                            await conn.execute(
+                                "INSERT INTO snapshots(observation_id,jpeg,expires_at) VALUES($1,$2,$3)",
+                                observation_id,
+                                picture,
+                                utcnow() + timedelta(hours=self.settings.snapshot_hours),
+                            )
                         # Recheck enabled state inside the transaction: a paused watch cannot send a late alert.
                         valid_ids = {str(w["id"]) for w in watches}
                         for match in result.watches:
@@ -301,19 +360,23 @@ class Runtime:
                                 continue
                             active = watch["active"] if prior else False
                             if match.event_detected and not active:
+                                alert = {
+                                    "observation_id": str(observation_id),
+                                    "watch_id": str(watch["id"]),
+                                    "instruction": watch["instruction"],
+                                    "description": result.description,
+                                    "change_description": result.change_description,
+                                    "observed_at": frame.observed_at.isoformat(),
+                                    "snapshot": picture is not None,
+                                    "call_me": watch["call_me"],
+                                }
                                 await self.db.enqueue(
-                                    "notify",
-                                    f"watch:{watch['id']}:{frame.key}",
-                                    {
-                                        "observation_id": str(observation_id),
-                                        "watch_id": str(watch["id"]),
-                                        "instruction": watch["instruction"],
-                                        "description": result.description,
-                                        "change_description": result.change_description,
-                                        "observed_at": frame.observed_at.isoformat(),
-                                    },
-                                    conn,
+                                    "notify", f"watch:{watch['id']}:{frame.key}", alert, conn
                                 )
+                                if watch["call_me"]:
+                                    await self.db.enqueue(
+                                        "call", f"call:{watch['id']}:{frame.key}", alert, conn
+                                    )
                                 if watch["flash_light"]:
                                     flash_requests.append(f"watch:{watch['id']}:{frame.key}")
                             if match.condition_present is not None:
@@ -337,6 +400,7 @@ class Runtime:
                     "observed_at": frame.observed_at,
                     "description": result.description,
                     "change_description": result.change_description,
+                    "has_snapshot": picture is not None,
                 }
             except Exception:
                 with contextlib.suppress(Exception):
@@ -399,13 +463,14 @@ class Runtime:
             ):
                 raise ValueError("Provide at most 20 short keywords")
             await pool.execute(
-                """INSERT INTO watches(id,device_id,instruction,keywords,flash_light) VALUES($1,$2,$3,$4,$5)
-                ON CONFLICT(id) DO NOTHING""",
+                """INSERT INTO watches(id,device_id,instruction,keywords,flash_light,call_me)
+                VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO NOTHING""",
                 watch_id,
                 self.settings.device_id,
                 instruction,
                 keywords,
                 args["flash_light"],
+                args["call_me"],
             )
             self.revision += 1
             return public(await pool.fetchrow("SELECT * FROM watches WHERE id=$1", watch_id))
@@ -422,8 +487,9 @@ class Runtime:
                 raise ValueError("Watch not found")
             if not args["enabled"]:
                 await pool.execute(
-                    "UPDATE jobs SET status='cancelled' WHERE kind='notify' AND payload->>'watch_id'=$1 AND status IN ('pending','running')",
+                    "UPDATE jobs SET status='cancelled' WHERE kind = ANY($2) AND payload->>'watch_id'=$1 AND status IN ('pending','running')",
                     args["watch_id"],
+                    list(ALERT_KINDS),
                 )
             self.revision += 1
             return dict(row)
@@ -466,7 +532,8 @@ class Runtime:
                 self.previous_description = ""
                 if not self.camera_enabled:
                     await pool.execute(
-                        "UPDATE jobs SET status='cancelled' WHERE kind='notify' AND status IN ('pending','running')"
+                        "UPDATE jobs SET status='cancelled' WHERE kind = ANY($1) AND status IN ('pending','running')",
+                        list(ALERT_KINDS),
                     )
             self.revision += 1
             return {**self.status(), "privacy_epoch": camera_epoch}
@@ -496,7 +563,8 @@ class Runtime:
                         # Scrub content-bearing contexts to prevent forgotten memories resurfacing.
                         await conn.execute("DELETE FROM conversations")
                         await conn.execute(
-                            "UPDATE jobs SET payload='{}',result=NULL,status='cancelled' WHERE kind='notify'"
+                            "UPDATE jobs SET payload='{}',result=NULL,status='cancelled' WHERE kind = ANY($1)",
+                            [*ALERT_KINDS, "digest"],
                         )
                         await conn.execute(
                             """UPDATE jobs SET payload='{}',result=NULL,status='cancelled'
@@ -518,6 +586,49 @@ class Runtime:
                 "privacy_epoch": self.privacy_epoch,
                 "relay_messages": "Already-sent Relay messages are not deleted",
             }
+        if name == "set_snapshots":
+            self.snapshots_enabled = args["enabled"]
+            await pool.execute(
+                "UPDATE devices SET snapshots_enabled=$2 WHERE id=$1",
+                self.settings.device_id,
+                args["enabled"],
+            )
+            deleted = 0
+            if not args["enabled"]:
+                deleted = len(
+                    await pool.fetch(
+                        """DELETE FROM snapshots s USING observations o
+                        WHERE o.id=s.observation_id AND o.device_id=$1 RETURNING s.observation_id""",
+                        self.settings.device_id,
+                    )
+                )
+            self.revision += 1
+            return {
+                "snapshots_enabled": args["enabled"],
+                "retention_hours": self.settings.snapshot_hours,
+                "pictures_deleted": deleted,
+            }
+        if name == "call_owner":
+            job = await self.db.enqueue(
+                "call",
+                f"call:request:{request_id}",
+                {"reason": args["reason"], "requested_at": utcnow().isoformat()},
+            )
+            return {
+                "status": "queued" if job else "already_requested",
+                "note": "The Relay agent rings the owner; queued does not mean answered.",
+            }
+        if name == "send_digest":
+            now = datetime.now(ZoneInfo(self.settings.timezone))
+            start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            job = await self.db.enqueue(
+                "digest",
+                f"digest:request:{request_id}",
+                {"start": start.isoformat(), "end": now.isoformat(), "scheduled": False},
+            )
+            return {"status": "queued" if job else "already_requested"}
+        if name == "send_photo":
+            raise ValueError("Photos can only be sent from the Relay chat")
         raise ValueError(f"Unknown tool: {name}")
 
     async def store_turn(self, chat_id, request_id, role, content, privacy_epoch):

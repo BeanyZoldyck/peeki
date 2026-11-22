@@ -285,7 +285,9 @@ async def test_selected_voice_streams_pcm_to_relay():
         requests.append(request)
         return httpx.Response(200, content=pcm)
 
-    agent = SimpleNamespace(settings=Settings(elevenlabs_key="test-key"))
+    agent = SimpleNamespace(
+        settings=Settings(elevenlabs_key="test-key", call_tts_model="eleven_multilingual_v2")
+    )
     session = PeekiCall(agent, "test", "owner")
     transport = SimpleNamespace(
         queued_audio_ms=lambda: 0, write_audio=AsyncMock(), wait_for_playout=AsyncMock()
@@ -375,7 +377,7 @@ async def test_call_startup_joins_before_muting_and_cleans_up(monkeypatch):
     monkeypatch.setattr(PeekiCall, "send_video", end)
     agent = SimpleNamespace(
         relay=SimpleNamespace(base_url="https://api.relayapp.im"),
-        settings=SimpleNamespace(elevenlabs_key="test-not-a-secret"),
+        settings=Settings(elevenlabs_key="test-not-a-secret"),
     )
     session = PeekiCall(agent, "test-call", "owner")
     await session.run()

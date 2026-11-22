@@ -6,6 +6,9 @@ import asyncpg
 
 from peeki.config import ROOT, Settings
 
+HAS_SNAPSHOT = """EXISTS(SELECT 1 FROM snapshots s WHERE s.observation_id=o.id
+    AND s.expires_at > now()) AS has_snapshot"""
+
 
 def utcnow():
     return datetime.now(timezone.utc)
@@ -77,7 +80,7 @@ class Database:
 
     async def search(self, query="", start=None, end=None, limit=50, before=None):
         rows = await self.ready().fetch(
-            """SELECT * FROM observations WHERE device_id=$1
+            f"""SELECT *, {HAS_SNAPSHOT} FROM observations o WHERE device_id=$1
             AND ($2::timestamptz IS NULL OR observed_at >= $2)
             AND ($3::timestamptz IS NULL OR observed_at < $3)
             AND ($4='' OR to_tsvector('english', description || ' ' || change_description)

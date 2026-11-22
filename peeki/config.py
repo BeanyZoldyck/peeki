@@ -18,7 +18,24 @@ class Settings:
     call_model: str = "grok-4.20-0309-non-reasoning"
     elevenlabs_key: str = field(default_factory=lambda: os.getenv("ELEVEN_LABS_API_KEY", ""))
     call_voice_id: str = "BRruTxiLM2nszrcCIpz1"
-    call_tts_model: str = "eleven_multilingual_v2"
+    # The Goofy Cartoon Kid clone is fine-tuned for eleven_v4 and eleven_v4_turbo too.
+    call_tts_model: str = field(
+        default_factory=lambda: os.getenv("PEEKI_CALL_TTS_MODEL", "eleven_multilingual_v2")
+    )
+    call_vad_seconds: float = field(
+        default_factory=lambda: float(os.getenv("PEEKI_CALL_VAD_SECONDS", "0.8"))
+    )
+    voice_alerts: bool = field(
+        default_factory=lambda: os.getenv("PEEKI_VOICE_ALERTS", "1") not in ("", "0", "false")
+    )
+    public_url: str = field(
+        default_factory=lambda: os.getenv("PEEKI_PUBLIC_URL", "https://peeki.tech")
+    )
+    snapshot_hours: float = field(
+        default_factory=lambda: float(os.getenv("PEEKI_SNAPSHOT_HOURS", "24"))
+    )
+    # Local HH:MM for the automatic daily recap; empty sends recaps only on request.
+    digest_time: str = field(default_factory=lambda: os.getenv("PEEKI_DIGEST_TIME", ""))
     portal_password: str = field(default_factory=lambda: os.getenv("PEEKI_PORTAL_PASSWORD", ""))
     device_token: str = field(default_factory=lambda: os.getenv("PEEKI_DEVICE_TOKEN", ""))
     agent_token: str = field(default_factory=lambda: os.getenv("PEEKI_AGENT_TOKEN", ""))

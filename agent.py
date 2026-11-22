@@ -11,17 +11,49 @@ import json
 import logging
 import os
 from dataclasses import replace
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import httpx
 from relaymessenger import Relay
+from relaymessenger.errors import RelayAPIError
 from relaymessenger.websocket import run_websocket
 
-from peeki.brain import respond
-from peeki.calls import PeekiCall
+from peeki.brain import RELAY_TOOLS, TOOLS, respond
+from peeki.calls import PeekiCall, synthesize
 from peeki.config import ROOT, Settings
+from peeki.snapshots import signed_url
 from peeki.vision import Grok
 
 log = logging.getLogger("peeki.agent")
+# Shown in the Relay chat header while a slow tool runs.
+ACTIVITY = {
+    "get_current_view": ("👀", "Taking a look"),
+    "search_observations": ("📖", "Remembering"),
+    "send_photo": ("📸", "Taking a photo"),
+}
+BUTTONS = (
+    "Alert and recap cards carry reply buttons. Act on tapped_button.id: "
+    "show:<observation_id> = send_photo, then say what you see; flash = flash_light; "
+    "call:<observation_id> = call_owner; pause:<watch_id> = set_watch enabled=false for that id; "
+    "save:<observation_id> = save_observation for that id."
+)
+
+
+def clip(text, limit):
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1].rsplit(" ", 1)[0] + "…"
+
+
+def highlights(observations, limit=10):
+    """Deterministic recap picks, so a retried send has the same cards."""
+    chosen = [o for o in observations if o.get("has_snapshot")] or observations
+    chosen = [o for o in chosen if o.get("change_description")] or chosen
+    chosen = sorted(chosen, key=lambda o: o["observed_at"])
+    if len(chosen) > limit:
+        step = len(chosen) / limit
+        chosen = [chosen[int(index * step)] for index in range(limit)]
+    return chosen
 
 
 class PeekiAgent:
@@ -40,6 +72,8 @@ class PeekiAgent:
         self.calls = {}
         self.call_tasks = {}
         self.call_revisions = {}
+        # Why Peeki rang, by call ID, for the greeting once the owner picks up.
+        self.outbound = {}
         self.turn_lock = asyncio.Lock()
 
     async def api(self, method, path, **kwargs):
@@ -74,6 +108,8 @@ class PeekiAgent:
             if call_id in self.call_tasks:
                 self.call_tasks[call_id].cancel()
             return
+        if call.get("status") == "in-progress" and call_id in self.calls:
+            self.calls[call_id].answered.set()
         if call.get("status") != "ringing" or call_id in self.call_tasks:
             return
         if (
@@ -84,7 +120,8 @@ class PeekiAgent:
             # Do not disclose a private device to another chat or join twice.
             await self.relay.calls.end(call_id)
             return
-        session = PeekiCall(self, call_id, call["chat_id"])
+        outbound = (call.get("from") or {}).get("kind") == "agent"
+        session = PeekiCall(self, call_id, call["chat_id"], outbound=outbound)
         self.calls[call_id] = session
 
         async def run_call():
@@ -135,17 +172,26 @@ class PeekiAgent:
 
         async def execute(name, arguments):
             nonlocal epoch
-            result = await self.api(
-                "POST",
-                "/internal/tools",
-                json={"name": name, "arguments": arguments, "request_id": request_id},
-            )
+            async with self.activity(chat_id, name):
+                if name == "send_photo":
+                    return await self.send_photo(chat_id, request_id)
+                result = await self.api(
+                    "POST",
+                    "/internal/tools",
+                    json={"name": name, "arguments": arguments, "request_id": request_id},
+                )
             if name in ("forget_observations", "set_camera") and "privacy_epoch" in result:
                 epoch = result["privacy_epoch"]
             return result
 
         reply = await respond(
-            grok or self.grok, execute, state["history"], text, state["timezone"], context
+            grok or self.grok,
+            execute,
+            state["history"],
+            text,
+            state["timezone"],
+            context,
+            tools=TOOLS + RELAY_TOOLS,
         )
         await self.api(
             "POST",
@@ -159,6 +205,201 @@ class PeekiAgent:
             },
         )
         return reply
+
+    @contextlib.asynccontextmanager
+    async def activity(self, chat_id, tool_name):
+        # Best effort: a missing status line must never fail the tool itself.
+        activity_id = None
+        if tool_name in ACTIVITY:
+            emoji, text = ACTIVITY[tool_name]
+            with contextlib.suppress(Exception):
+                started = await self.relay.chats.set_activity(chat_id, text=text, emoji=emoji)
+                activity_id = started["activity"]["id"]
+        try:
+            yield
+        finally:
+            if activity_id:
+                with contextlib.suppress(Exception):
+                    await self.relay.chats.clear_activity(chat_id, activity_id=activity_id)
+
+    async def send(self, chat_id, parts, key):
+        return await self.relay.chats.messages.send(
+            chat_id, {"message": {"parts": parts, "idempotency_key": key}}
+        )
+
+    async def send_card(self, chat_id, text, card, key):
+        try:
+            return await self.send(chat_id, [{"type": "text", "value": text}, card], key)
+        except RelayAPIError as exc:
+            if exc.status not in (400, 422):
+                raise
+            # An unreachable picture link must not swallow the alert itself.
+            log.warning("Relay refused a card (code %s); sending text", exc.code)
+            return await self.send(chat_id, [{"type": "text", "value": text}], f"{key}-text")
+
+    async def send_photo(self, chat_id, request_id):
+        for _ in range(12):
+            # The request also switches the camera to fast live uploads.
+            response = await self.server.get("/internal/camera/call.jpg", timeout=5)
+            if response.status_code == 200:
+                break
+            if response.status_code != 404:
+                response.raise_for_status()
+            await asyncio.sleep(0.5)
+        else:
+            return {"error": "No fresh camera frame; the camera may be paused or offline"}
+        jpeg = response.content
+        upload = await self.relay.attachments.create(
+            filename="peeki.jpg", content_type="image/jpeg", size_bytes=len(jpeg)
+        )
+        await self.relay.attachments.upload(upload, jpeg)
+        try:
+            await self.send(
+                chat_id,
+                [{"type": "media", "attachment_id": upload["attachment_id"]}],
+                f"photo-{request_id}",
+            )
+        except RelayAPIError as exc:
+            # A retried turn re-uploads; the first photo under this key already arrived.
+            if exc.status != 409:
+                raise
+        return {"sent": True, "observed_at": response.headers.get("x-observed-at")}
+
+    async def send_voice_memo(self, chat_id, text):
+        if not (self.settings.voice_alerts and self.settings.elevenlabs_key):
+            return
+        try:
+            async with httpx.AsyncClient(timeout=45) as client:
+                audio = await synthesize(client, self.settings, text)
+            upload = await self.relay.attachments.create(
+                filename="peeki.mp3",
+                content_type="audio/mpeg",
+                size_bytes=len(audio),
+                duration_ms=len(audio) * 8 // 128,  # mp3_44100_128 is 128 kbit/s.
+            )
+            await self.relay.attachments.upload(upload, audio)
+            await self.relay.chats.send_voicememo(chat_id, attachment_id=upload["attachment_id"])
+        except Exception as exc:
+            # The card already carries the alert; the memo is a bonus.
+            log.warning("Voice memo unavailable (%s)", type(exc).__name__)
+
+    def owner_chat(self):
+        chat_id = self.owner.get("chat_id")
+        if not chat_id:
+            raise RuntimeError("Set owner.json with the owner's Relay chat_id")
+        return chat_id
+
+    async def notify(self, job):
+        payload = job["payload"]
+        chat_id = self.owner_chat()
+        reply = await self.answer(
+            chat_id,
+            job["dedupe_key"],
+            "Tell me briefly about the new event matching my watch. Use the supplied observation and its time; do not inspect the camera again.",
+            payload,
+        )
+        await self.update(job, "check")
+        for session in self.calls.values():
+            session.announce(f"alert-{job['dedupe_key']}", payload)
+        observation_id = payload["observation_id"]
+        card = {
+            "type": "rich_card",
+            "title": clip(payload["instruction"], 200),
+            "description": clip(payload.get("change_description") or payload["description"], 600),
+            "suggestions": [
+                {"type": "reply", "label": "Show me", "id": f"show:{observation_id}"},
+                {"type": "reply", "label": "Flash light", "id": "flash"},
+                {"type": "reply", "label": "Call me", "id": f"call:{observation_id}"},
+                {"type": "reply", "label": "Pause this watch", "id": f"pause:{payload['watch_id']}"},
+            ],
+        }
+        if payload.get("snapshot"):
+            url = signed_url(self.settings, observation_id, payload["observed_at"])
+            card["media"] = {"type": "image", "url": url, "height": "tall"}
+        sent = await self.send_card(chat_id, reply, card, job["dedupe_key"])
+        # A live call already says it aloud, and a call_me watch is about to ring.
+        if not self.calls and not payload.get("call_me"):
+            await self.send_voice_memo(chat_id, reply)
+        return {"sent": True, "relay_result": sent}
+
+    async def ring_owner(self, job):
+        payload = job["payload"]
+        chat_id = self.owner_chat()
+        if self.call_tasks:
+            return {"rang": False, "reason": "already on a call; the alert is announced there"}
+        stamp = payload.get("observed_at") or payload.get("requested_at")
+        if stamp and (datetime.now(timezone.utc) - datetime.fromisoformat(stamp)).total_seconds() > 180:
+            # Never ring someone about something long past, e.g. after the agent was down.
+            return {"rang": False, "reason": "stale"}
+        try:
+            created = await self.relay.calls.create(
+                chat_id, to=[self.owner["handle"]], idempotency_key=job["dedupe_key"][:255]
+            )
+        except RelayAPIError as exc:
+            if exc.status in (403, 422, 503):
+                log.warning("Relay declined Peeki's call (code %s)", exc.code)
+                return {"rang": False, "reason": f"relay_{exc.code}"}
+            raise
+        call_id = created["call"]["id"]
+        self.outbound[call_id] = payload
+        return {"rang": True, "call_id": call_id}
+
+    async def send_digest(self, job):
+        payload = job["payload"]
+        chat_id = self.owner_chat()
+        found = await self.api(
+            "POST",
+            "/internal/tools",
+            json={
+                "name": "search_observations",
+                "arguments": {"start": payload["start"], "end": payload["end"], "limit": 100},
+                "request_id": job["dedupe_key"],
+            },
+        )
+        observations = found["observations"]
+        if not observations and payload.get("scheduled"):
+            return {"sent": False, "reason": "no memories today"}
+        reply = await self.answer(
+            chat_id,
+            job["dedupe_key"],
+            "Send me a warm recap of my day so far in three or four short sentences. Use the "
+            "memories in task context with local times, and be honest about gaps. No tools needed.",
+            {
+                "recap_range": {"start": payload["start"], "end": payload["end"]},
+                "memories": [
+                    {
+                        "observed_at": o["observed_at"],
+                        "description": clip(o["description"], 300),
+                        "change": clip(o["change_description"], 200),
+                    }
+                    for o in sorted(observations, key=lambda o: o["observed_at"])
+                ],
+            },
+        )
+        await self.update(job, "check")
+        zone = ZoneInfo(self.settings.timezone)
+        cards = []
+        for o in highlights(observations):
+            card = {
+                "title": datetime.fromisoformat(o["observed_at"]).astimezone(zone).strftime("%-I:%M %p"),
+                "description": clip(o["change_description"] or o["description"], 280),
+                "suggestions": [{"type": "reply", "label": "Save this", "id": f"save:{o['id']}"}],
+            }
+            if o.get("has_snapshot"):
+                url = signed_url(self.settings, o["id"], o["observed_at"])
+                card["media"] = {"type": "image", "url": url, "height": "medium"}
+            cards.append(card)
+        if len(cards) >= 2:
+            sent = await self.send_card(
+                chat_id, reply, {"type": "carousel", "cards": cards}, job["dedupe_key"]
+            )
+        elif cards:
+            sent = await self.send_card(
+                chat_id, reply, {"type": "rich_card", **cards[0]}, job["dedupe_key"]
+            )
+        else:
+            sent = await self.send(chat_id, [{"type": "text", "value": reply}], job["dedupe_key"])
+        return {"sent": True, "cards": len(cards), "relay_result": sent}
 
     async def update(self, job, action, **kwargs):
         return await self.api(
@@ -179,26 +420,11 @@ class PeekiAgent:
     async def handle_job(self, job):
         payload = job["payload"]
         if job["kind"] == "notify":
-            chat_id = self.owner.get("chat_id")
-            if not chat_id:
-                raise RuntimeError("Set owner.json with the owner's Relay chat_id")
-            reply = await self.answer(
-                chat_id,
-                job["dedupe_key"],
-                "Tell me briefly about the new event matching my watch. Use the supplied observation and its time; do not inspect the camera again.",
-                payload,
-            )
-            await self.update(job, "check")
-            sent = await self.relay.chats.messages.send(
-                chat_id,
-                {
-                    "message": {
-                        "parts": [{"type": "text", "value": reply}],
-                        "idempotency_key": job["dedupe_key"],
-                    }
-                },
-            )
-            return {"sent": True, "relay_result": sent}
+            return await self.notify(job)
+        if job["kind"] == "call":
+            return await self.ring_owner(job)
+        if job["kind"] == "digest":
+            return await self.send_digest(job)
         if payload.get("event_type") != "message.received":
             return {"ignored": True}
         data = payload["data"]
@@ -211,9 +437,18 @@ class PeekiAgent:
         text = "\n".join(p["value"] for p in data.get("parts", []) if p.get("type") == "text")
         if not text or (data["chat"].get("is_group") and f"@{self.handle}" not in text):
             return {"ignored": True}
+        tapped = next(
+            (p for p in data.get("parts", []) if p.get("type") == "suggestion_response"), None
+        )
+        # Dispatch a card button on its id, never on the label text.
+        context = (
+            {"tapped_button": {"id": str(tapped.get("id", ""))[:300]}, "buttons": BUTTONS}
+            if tapped
+            else None
+        )
         await self.relay.chats.start_typing(chat_id)
         try:
-            reply = await self.answer(chat_id, payload["event_id"], text)
+            reply = await self.answer(chat_id, payload["event_id"], text, context)
             await self.update(job, "check")
             sent = await self.relay.chats.messages.send(
                 chat_id,

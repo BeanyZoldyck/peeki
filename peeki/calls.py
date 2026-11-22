@@ -36,12 +36,39 @@ VOICE_SETTINGS = {
     "use_speaker_boost": True,
     "speed": 1.0,
 }
-STT_URL = (
-    "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
-    "?model_id=scribe_v2_realtime&audio_format=pcm_16000"
-    "&commit_strategy=vad&vad_silence_threshold_secs=0.8"
-    "&include_timestamps=false"
-)
+TTS_URL = "https://api.elevenlabs.io/v1/text-to-speech"
+
+
+def voice_settings(model):
+    # Eleven v4 only takes Stability and Similarity; Style, Speed and boost are v2 controls.
+    if model.startswith("eleven_v4"):
+        return {key: VOICE_SETTINGS[key] for key in ("stability", "similarity_boost")}
+    return VOICE_SETTINGS
+
+
+def stt_url(silence_seconds=0.8):
+    return (
+        "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
+        "?model_id=scribe_v2_realtime&audio_format=pcm_16000"
+        f"&commit_strategy=vad&vad_silence_threshold_secs={silence_seconds:g}"
+        "&include_timestamps=false"
+    )
+
+
+async def synthesize(client, settings, text, output_format="mp3_44100_128"):
+    """A whole clip in Peeki's call voice, for Relay voice memos."""
+    response = await client.post(
+        f"{TTS_URL}/{settings.call_voice_id}",
+        params={"output_format": output_format},
+        headers={"xi-api-key": settings.elevenlabs_key},
+        json={
+            "text": speech_text(text),
+            "model_id": settings.call_tts_model,
+            "voice_settings": voice_settings(settings.call_tts_model),
+        },
+    )
+    response.raise_for_status()
+    return response.content
 
 
 def speech_text(text):
@@ -130,8 +157,12 @@ def render_video(jpeg, caption, heard="", companion=None):
 
 
 class PeekiCall:
-    def __init__(self, agent, call_id, chat_id):
+    def __init__(self, agent, call_id, chat_id, outbound=False):
         self.agent, self.call_id, self.chat_id = agent, call_id, chat_id
+        # Peeki rang the owner: it joins while ringing and speaks once they pick up.
+        self.outbound = outbound
+        self.answered = asyncio.Event()
+        self.turn_context = {}
         self.done = asyncio.Event()
         self.audio = asyncio.Queue(maxsize=100)
         self.turns = asyncio.Queue(maxsize=8)
@@ -215,6 +246,7 @@ class PeekiCall:
     async def answer_turns(self):
         while True:
             request_id, text = await self.turns.get()
+            extra = self.turn_context.pop(request_id, {})
             revision = self.speech_revision
             speech_enqueued = False
             # Retries reuse the stored reply and tool request IDs. Never reflash
@@ -229,6 +261,7 @@ class PeekiCall:
                             "channel": "voice_relay_call",
                             "call_id": self.call_id,
                             "instructions": "You are on a voice call. Reply naturally in one or two short sentences, with no Markdown lists. Your words will be spoken in the selected Goofy Cartoon Kid voice, captioned on the ESP32 video, and sent to Relay chat. Use the same tools as text chat; never invent observations or claim actions succeeded before tool results.",
+                            **extra,
                         },
                         grok=self.agent.call_grok,
                     )
@@ -312,13 +345,13 @@ class PeekiCall:
         log.info("Call speech synthesis started: %s", self.call_id)
         async with self.tts_client.stream(
             "POST",
-            f"https://api.elevenlabs.io/v1/text-to-speech/{settings.call_voice_id}/stream",
+            f"{TTS_URL}/{settings.call_voice_id}/stream",
             params={"output_format": "pcm_24000"},
             headers={"xi-api-key": settings.elevenlabs_key},
             json={
                 "text": text,
                 "model_id": settings.call_tts_model,
-                "voice_settings": VOICE_SETTINGS,
+                "voice_settings": voice_settings(settings.call_tts_model),
             },
         ) as response:
             response.raise_for_status()
@@ -412,6 +445,37 @@ class PeekiCall:
             next_frame = max(next_frame + 1 / 24, time.monotonic())
             await asyncio.sleep(max(0, next_frame - time.monotonic()))
 
+    async def greet_when_answered(self):
+        try:
+            await asyncio.wait_for(self.answered.wait(), timeout=45)
+        except TimeoutError:
+            log.info("Outbound call unanswered: %s", self.call_id)
+            return  # Ending this worker hangs up.
+        request_id = f"call-{self.call_id}-greeting"
+        reason = self.agent.outbound.pop(self.call_id, {})
+        self.turn_context[request_id] = {"why_peeki_called": reason}
+        self.turns.put_nowait(
+            (
+                request_id,
+                "You just rang the owner and they picked up this Relay call. In one or two short "
+                "sentences, tell them why you called using why_peeki_called in task context. They can "
+                "see your live camera. Do not run tools or invent anything beyond that context.",
+            )
+        )
+        await self.done.wait()
+
+    def announce(self, request_id, alert):
+        """A watch fired mid-call: say it out loud instead of only texting."""
+        self.turn_context[request_id] = {"watch_alert": alert}
+        with contextlib.suppress(asyncio.QueueFull):
+            self.turns.put_nowait(
+                (
+                    request_id,
+                    "One of my watches just matched while we're on this call. Tell me about it in one "
+                    "short sentence using watch_alert in task context; do not inspect the camera again.",
+                )
+            )
+
     async def run(self):
         import os
 
@@ -441,7 +505,7 @@ class PeekiCall:
             # The join deadline is shorter than Relay's 32-second ring timeout.
             async with (
                 websockets.connect(
-                    STT_URL,
+                    stt_url(self.agent.settings.call_vad_seconds),
                     additional_headers={"xi-api-key": self.agent.settings.elevenlabs_key},
                     open_timeout=10,
                 ) as socket,
@@ -452,25 +516,26 @@ class PeekiCall:
                 # Room-state updates require a joined room.
                 transport.set_muted(False)
                 log.info("Voice call connected: %s", self.call_id)
-                self.turns.put_nowait(
-                    (
-                        f"call-{self.call_id}-greeting",
-                        "The owner just joined this voice Relay call. Greet them warmly in one short sentence. "
-                        "Do not invent camera observations or run tools for this greeting.",
-                    )
-                )
-                tasks = [
-                    asyncio.create_task(coro, name=name)
-                    for name, coro in (
-                        ("audio-to-stt", self.send_audio(socket)),
-                        ("stt-transcripts", self.read_transcripts(socket)),
-                        ("answer-turns", self.answer_turns()),
-                        ("speech-playout", self.speak_replies()),
-                        ("video", self.send_video(source)),
-                        ("camera-poll", self.update_camera()),
-                        ("call-ended", self.done.wait()),
-                    )
+                workers = [
+                    ("audio-to-stt", self.send_audio(socket)),
+                    ("stt-transcripts", self.read_transcripts(socket)),
+                    ("answer-turns", self.answer_turns()),
+                    ("speech-playout", self.speak_replies()),
+                    ("video", self.send_video(source)),
+                    ("camera-poll", self.update_camera()),
+                    ("call-ended", self.done.wait()),
                 ]
+                if self.outbound:
+                    workers.append(("outbound-greeting", self.greet_when_answered()))
+                else:
+                    self.turns.put_nowait(
+                        (
+                            f"call-{self.call_id}-greeting",
+                            "The owner just joined this voice Relay call. Greet them warmly in one short sentence. "
+                            "Do not invent camera observations or run tools for this greeting.",
+                        )
+                    )
+                tasks = [asyncio.create_task(coro, name=name) for name, coro in workers]
                 finished, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for task in finished:
                     if not task.cancelled() and (error := task.exception()) is not None:

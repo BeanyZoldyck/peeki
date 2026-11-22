@@ -30,8 +30,9 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Stre
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
+from peeki import snapshots
 from peeki.config import ROOT, Settings
-from peeki.db import utcnow
+from peeki.db import HAS_SNAPSHOT, utcnow
 from peeki.runtime import Runtime, timestamp
 
 
@@ -306,13 +307,30 @@ def create_app(settings=None):
     @app.get("/api/observations/{observation_id}", dependencies=[Depends(owner)])
     async def observation_detail(observation_id: UUID):
         row = await runtime.db.ready().fetchrow(
-            "SELECT * FROM observations WHERE id=$1 AND device_id=$2",
+            f"SELECT *, {HAS_SNAPSHOT} FROM observations o WHERE id=$1 AND device_id=$2",
             observation_id,
             settings.device_id,
         )
         if not row:
             raise HTTPException(404, "This memory no longer exists")
         return dict(row)
+
+    async def snapshot_response(observation_id):
+        jpeg = await runtime.snapshot(observation_id)
+        if not jpeg:
+            raise HTTPException(404, "This picture expired or was never kept")
+        return Response(jpeg, media_type="image/jpeg")
+
+    @app.get("/api/observations/{observation_id}/snapshot.jpg", dependencies=[Depends(owner)])
+    async def owner_snapshot(observation_id: UUID):
+        return await snapshot_response(observation_id)
+
+    @app.get("/api/snapshots/{observation_id}.jpg")
+    async def signed_snapshot(observation_id: UUID, expires: int = 0, signature: str = ""):
+        # Relay fetches card images without a session, so the link is signed and expiring.
+        if not snapshots.valid(settings.agent_token, observation_id, expires, signature):
+            raise HTTPException(404, "This picture link expired")
+        return await snapshot_response(observation_id)
 
     @app.post("/api/tools", dependencies=[Depends(owner)])
     async def owner_tool(body: ToolCall):
