@@ -36,7 +36,14 @@ BUTTONS = (
     "Alert and recap cards carry reply buttons. Act on tapped_button.id: "
     "show:<observation_id> = send_photo, then say what you see; flash = flash_light; "
     "call:<observation_id> = call_owner; pause:<watch_id> = set_watch enabled=false for that id; "
-    "save:<observation_id> = save_observation for that id."
+    "save:<observation_id> = save_observation for that id; "
+    "rfid:camera:<uid> or rfid:away:<uid> = set_rfid_tag with that uid and action."
+)
+RFID_HELP = (
+    "Peeki's RFID reader. tap=camera: the privacy card just toggled the camera (camera_enabled "
+    "is the new state). tap=leaving: the away tag marked the owner out; the next tap welcomes "
+    "them home with a recap. tap=unknown: a new card; ask what it should do. Buttons offer a "
+    "camera on/off switch or a leaving & home tag."
 )
 
 
@@ -144,14 +151,14 @@ class PeekiAgent:
         log.error("Relay requested full sync; automatic full-sync recovery is not implemented")
         raise RuntimeError("Relay full sync requires canonical chat recovery")
 
-    async def answer(self, chat_id, request_id, text, context=None, grok=None):
+    async def answer(self, chat_id, request_id, text, context=None, grok=None, on_delta=None):
         # Calls and text share history; serialize turns to preserve follow-ups.
         if not hasattr(self, "turn_lock"):
             self.turn_lock = asyncio.Lock()
         async with self.turn_lock:
-            return await self._answer(chat_id, request_id, text, context, grok)
+            return await self._answer(chat_id, request_id, text, context, grok, on_delta)
 
-    async def _answer(self, chat_id, request_id, text, context=None, grok=None):
+    async def _answer(self, chat_id, request_id, text, context=None, grok=None, on_delta=None):
         state = await self.api(
             "GET", "/internal/history", params={"chat_id": chat_id, "request_id": request_id}
         )
@@ -192,6 +199,7 @@ class PeekiAgent:
             state["timezone"],
             context,
             tools=TOOLS + RELAY_TOOLS,
+            on_delta=on_delta,
         )
         await self.api(
             "POST",
@@ -359,11 +367,17 @@ class PeekiAgent:
         observations = found["observations"]
         if not observations and payload.get("scheduled"):
             return {"sent": False, "reason": "no memories today"}
+        prompt = (
+            "I just tapped my away tag to say I'm home. Welcome me back, then recap what happened "
+            "while I was away in three or four short sentences."
+            if payload.get("welcome_home")
+            else "Send me a warm recap of my day so far in three or four short sentences."
+        )
         reply = await self.answer(
             chat_id,
             job["dedupe_key"],
-            "Send me a warm recap of my day so far in three or four short sentences. Use the "
-            "memories in task context with local times, and be honest about gaps. No tools needed.",
+            prompt + " Use the memories in task context with local times, and be honest about "
+            "gaps. No tools needed.",
             {
                 "recap_range": {"start": payload["start"], "end": payload["end"]},
                 "memories": [
@@ -401,6 +415,30 @@ class PeekiAgent:
             sent = await self.send(chat_id, [{"type": "text", "value": reply}], job["dedupe_key"])
         return {"sent": True, "cards": len(cards), "relay_result": sent}
 
+    async def tap(self, job):
+        payload = job["payload"]
+        chat_id = self.owner_chat()
+        reply = await self.answer(
+            chat_id,
+            job["dedupe_key"],
+            "Tell me in one short sentence about this tap on your RFID reader, using tap in "
+            "task context. No tools needed.",
+            {"tap": payload, "rfid": RFID_HELP},
+        )
+        await self.update(job, "check")
+        if payload["tap"] != "unknown":
+            return await self.send(chat_id, [{"type": "text", "value": reply}], job["dedupe_key"])
+        uid = payload["uid"]
+        card = {
+            "type": "rich_card",
+            "title": uid,
+            "suggestions": [
+                {"type": "reply", "label": "Camera on/off", "id": f"rfid:camera:{uid}"},
+                {"type": "reply", "label": "Leaving & home", "id": f"rfid:away:{uid}"},
+            ],
+        }
+        return await self.send_card(chat_id, reply, card, job["dedupe_key"])
+
     async def update(self, job, action, **kwargs):
         return await self.api(
             "POST",
@@ -425,6 +463,8 @@ class PeekiAgent:
             return await self.ring_owner(job)
         if job["kind"] == "digest":
             return await self.send_digest(job)
+        if job["kind"] == "tap":
+            return await self.tap(job)
         if payload.get("event_type") != "message.received":
             return {"ignored": True}
         data = payload["data"]

@@ -1,6 +1,6 @@
 """Validate model-supplied arguments before they touch the camera or database."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
@@ -56,6 +56,11 @@ class CallOwner(Arguments):
     reason: str = Field(default="", max_length=500)
 
 
+class RfidTag(Arguments):
+    uid: str = Field(pattern=r"^[0-9A-Fa-f]{2,20}$")
+    action: Literal["camera", "away", "none"]
+
+
 MODELS = {
     "search_observations": Search,
     "get_current_view": Identify,
@@ -71,6 +76,7 @@ MODELS = {
     "call_owner": CallOwner,
     "send_digest": Arguments,
     "send_photo": Arguments,
+    "set_rfid_tag": RfidTag,
 }
 
 

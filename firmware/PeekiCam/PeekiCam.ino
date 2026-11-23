@@ -1,9 +1,17 @@
 /* Peeki AI-Thinker: persistent authenticated WSS camera upload.
- * Dependencies: ArduinoJson 7, WebSockets 2.7.2; esp32:esp32:esp32cam.
+ * Dependencies: ArduinoJson 7, WebSockets 2.7.2, MFRC522 1.4; esp32:esp32:esp32cam.
  * Live preview targets 250 ms start-to-start; inference is separately server-gated.
+ *
+ * Optional sensors on the free SD-card pins (the SD slot is unused):
+ *   RC522 RFID (3.3 V only): SCK 14, MISO 13, MOSI 12, SDA/SS 15, RST to 3.3 V.
+ *   HC-SR04 ultrasonic: TRIG 2, ECHO 3 (U0RXD; serial logging still works).
+ *     A 5 V HC-SR04 needs a divider on ECHO, e.g. 1 kΩ in series and 2 kΩ to GND.
+ * Each sensor is detected at runtime, so an unwired board behaves as before.
  */
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <esp_wifi.h>
+#include <esp_event.h>
 #include <HTTPClient.h>
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
@@ -16,6 +24,21 @@
 #include "config.h"
 #else
 #include "config.example.h"
+#endif
+#ifndef PEEKI_SENSORS
+#define PEEKI_SENSORS 1
+#endif
+#if PEEKI_SENSORS
+#include <SPI.h>
+#include <MFRC522.h>
+static const int RFID_SCK = 14, RFID_MISO = 13, RFID_MOSI = 12, RFID_SS = 15;
+static const int SONAR_TRIG = 2, SONAR_ECHO = 3;
+static MFRC522 rfid(RFID_SS, MFRC522::UNUSED_PIN);
+static bool rfidReady = false, sonarSeen = false, isNear = false;
+static uint8_t nearVotes = 0, farVotes = 0;
+static uint32_t lastSonar = 0, lastRfidPoll = 0, lastTap = 0;
+static float nearCm = 80;
+static String lastTapUid;
 #endif
 
 static const int STATUS_LED = 33;
@@ -35,6 +58,18 @@ static uint32_t torchOffAt = 0, lastTorch = 0;
 static bool torchOn = false, haveFlashed = false;
 static String lastFlashId;
 static esp_timer_handle_t torchTimer = nullptr;
+static volatile int lastDiscReason = 0;
+
+void wifiEvent(void *, esp_event_base_t base, int32_t id, void *data) {
+  if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+    lastDiscReason = ((wifi_event_sta_disconnected_t *)data)->reason;
+    Serial.printf("[WiFi] disconnected reason %d\n", lastDiscReason);
+  } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+    Serial.println("[WiFi] associated");
+  } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+    Serial.printf("[WiFi] got IP %s\n", WiFi.localIP().toString().c_str());
+  }
+}
 
 void torchTimeout(void *) { digitalWrite(4, LOW); }
 
@@ -102,13 +137,88 @@ void applyConfig(uint8_t *payload, size_t length) {
   minUploadMs = constrain(doc["min_upload_ms"] | 1200, 250, 30000);
   refreshMs = constrain(doc["refresh_ms"] | 15000, 5000, 120000);
   diffThreshold = constrain(doc["diff_threshold"] | .035f, .005f, .5f);
+#if PEEKI_SENSORS
+  nearCm = constrain(doc["near_cm"] | 80.0f, 10.0f, 300.0f);
+#endif
   digitalWrite(STATUS_LED, captureEnabled ? LOW : HIGH);
 }
+
+#if PEEKI_SENSORS
+void sendEvent(JsonDocument &doc) {
+  String body; serializeJson(doc, body); socket.sendTXT(body);
+}
+
+void sendHello() {
+  JsonDocument doc; doc["type"] = "hello"; doc["rfid"] = rfidReady; doc["sonar"] = sonarSeen;
+  sendEvent(doc);
+}
+
+void initSensors() {
+  SPI.begin(RFID_SCK, RFID_MISO, RFID_MOSI, RFID_SS);
+  rfid.PCD_Init();
+  byte version = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+  rfidReady = version != 0x00 && version != 0xFF;
+  Serial.printf("[RFID] %s (version 0x%02x)\n", rfidReady ? "ready" : "not found", version);
+  pinMode(SONAR_TRIG, OUTPUT); digitalWrite(SONAR_TRIG, LOW);
+  pinMode(SONAR_ECHO, INPUT);
+}
+
+float readDistance() {
+  digitalWrite(SONAR_TRIG, HIGH); delayMicroseconds(10); digitalWrite(SONAR_TRIG, LOW);
+  unsigned long echo = pulseIn(SONAR_ECHO, HIGH, 25000);  // ~4 m round trip at most.
+  return echo ? echo / 58.0f : -1;
+}
+
+void blinkStatus() {
+  for (int i = 0; i < 2; i++) {
+    digitalWrite(STATUS_LED, !digitalRead(STATUS_LED)); delay(70);
+    digitalWrite(STATUS_LED, !digitalRead(STATUS_LED)); delay(70);
+  }
+}
+
+void serviceSensors(uint32_t now) {
+  if (rfidReady && now - lastRfidPoll >= 150) {
+    lastRfidPoll = now;
+    if (rfid.PICC_IsNewCardPresent() && rfid.PICC_ReadCardSerial()) {
+      char uid[2 * 10 + 1] = "";
+      for (byte i = 0; i < rfid.uid.size && i < 10; i++) sprintf(uid + 2 * i, "%02X", rfid.uid.uidByte[i]);
+      rfid.PICC_HaltA();
+      // A card resting on the reader re-reads constantly; one tap per card per 3 s.
+      if (lastTapUid != uid || now - lastTap > 3000) {
+        JsonDocument doc; doc["type"] = "rfid"; doc["uid"] = uid; sendEvent(doc);
+        Serial.printf("[RFID] tap %s\n", uid);
+        blinkStatus();
+      }
+      lastTap = now; lastTapUid = uid;
+    }
+  }
+  // Distance is only measured while the camera is allowed to watch.
+  if (!captureEnabled || now - lastSonar < 200) return;
+  lastSonar = now;
+  float cm = readDistance();
+  if (cm < 2 || cm > 400) return;
+  if (!sonarSeen) { sonarSeen = true; sendHello(); }
+  // Two agreeing readings and a 25% hysteresis band filter echo noise.
+  bool closer = cm < nearCm, farther = cm > nearCm * 1.25f;
+  nearVotes = closer ? nearVotes + 1 : 0;
+  farVotes = farther ? farVotes + 1 : 0;
+  if ((!isNear && nearVotes >= 2) || (isNear && farVotes >= 2)) {
+    isNear = !isNear;
+    if (isNear) forceRefresh = true;  // Upload a fresh frame right away.
+    JsonDocument doc; doc["type"] = "proximity"; doc["near"] = isNear; doc["distance_cm"] = cm;
+    sendEvent(doc);
+    Serial.printf("[Sonar] %s at %.0f cm\n", isNear ? "near" : "clear", cm);
+  }
+}
+#endif
 
 void socketEvent(WStype_t type, uint8_t *payload, size_t length) {
   if (type == WStype_CONNECTED) {
     socketReady = true; forceRefresh = true; haveBaseline = false;
     Serial.println("[WSS] camera connected");
+#if PEEKI_SENSORS
+    sendHello();
+#endif
   } else if (type == WStype_DISCONNECTED) {
     if (socketReady) disconnectedAt = millis();
     socketReady = false;
@@ -135,31 +245,61 @@ float changedFraction() {
 }
 
 void portalLogin() {
+  Serial.printf("[Portal] body %u bytes\n", (unsigned)strlen(PEEKI_PORTAL_BODY));
   if (!strlen(PEEKI_PORTAL_BODY)) return;
   lastPortal = millis();
   WiFiClientSecure portal;
   // Only the supplied captive-portal bootstrap; Peeki uploads always validate TLS.
   portal.setInsecure();
+  portal.setTimeout(8000);
+  portal.setHandshakeTimeout(8);
   HTTPClient http; http.setConnectTimeout(8000); http.setTimeout(8000);
-  if (!http.begin(portal, String("https://") + PEEKI_PORTAL_HOST + PEEKI_PORTAL_PATH)) return;
+  String url = String("https://") + PEEKI_PORTAL_HOST + PEEKI_PORTAL_PATH;
+  Serial.printf("[Portal] POST %s\n", url.c_str());
+  if (!http.begin(portal, url)) { Serial.println("[Portal] begin failed"); return; }
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
-  Serial.printf("[WiFi] captive portal status: %d\n", http.POST(PEEKI_PORTAL_BODY));
+  int code = http.POST(PEEKI_PORTAL_BODY);
   http.end();
+  Serial.printf("[Portal] status %d\n", code);
 }
 
 void connectWifi() {
   lastReconnect = millis();
-  WiFi.disconnect(); WiFi.mode(WIFI_STA); WiFi.setSleep(false);
-  WiFi.begin(PEEKI_WIFI_SSID, PEEKI_WIFI_PASSWORD);
+  WiFi.persistent(false);
+  WiFi.disconnect(true, true);
+  delay(100);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  // MGuest is OWE-TM: it advertises an open BSS alongside the hidden OWE one, so
+  // pin threshold OPEN and let the all-channel scan find the strongest match.
+  WiFi.begin(PEEKI_WIFI_SSID, strlen(PEEKI_WIFI_PASSWORD) ? PEEKI_WIFI_PASSWORD : nullptr,
+             0, nullptr, false);
+  wifi_config_t conf = {};
+  if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK) {
+    conf.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    conf.sta.threshold.rssi = -127;
+    conf.sta.pmf_cfg.capable = true;
+    conf.sta.pmf_cfg.required = false;
+    conf.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    esp_wifi_set_config(WIFI_IF_STA, &conf);
+  }
+  esp_wifi_connect();
   uint32_t start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) delay(100);
-  if (WiFi.status() != WL_CONNECTED) return;
-  Serial.printf("[WiFi] connected, RSSI %d\n", WiFi.RSSI());
-  portalLogin(); configTime(0, 0, "pool.ntp.org", "time.google.com");
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) delay(100);
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.printf("[WiFi] connect failed status %d reason %d\n", (int)WiFi.status(), lastDiscReason);
+    return;
+  }
+  Serial.printf("[WiFi] connected %s rssi %d ch %d\n", WiFi.localIP().toString().c_str(),
+                WiFi.RSSI(), WiFi.channel());
+  configTime(0, 0, "pool.ntp.org", "time.google.com");
 }
 
 void setup() {
   Serial.begin(115200); delay(500);
+  esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifiEvent, nullptr);
+  esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, &wifiEvent, nullptr);
   pinMode(4, OUTPUT); digitalWrite(4, LOW);
   esp_timer_create_args_t timerArgs = {};
   timerArgs.callback = torchTimeout; timerArgs.name = "torch-off";
@@ -167,7 +307,11 @@ void setup() {
   pinMode(STATUS_LED, OUTPUT); digitalWrite(STATUS_LED, HIGH);
   snprintf(bootId, sizeof(bootId), "%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
   packet = (uint8_t *)ps_malloc(PACKET_SIZE);
-  cameraReady = initCamera(); connectWifi();
+  cameraReady = initCamera();
+#if PEEKI_SENSORS
+  initSensors();
+#endif
+  connectWifi();
   serverHost = String(PEEKI_SERVER_URL).substring(8);
   int slash = serverHost.indexOf('/'); if (slash >= 0) serverHost = serverHost.substring(0, slash);
   authHeaders = String("Authorization: Bearer ") + PEEKI_DEVICE_TOKEN + "\r\nX-Boot-Id: " + bootId;
@@ -185,13 +329,17 @@ void loop() {
   }
   socket.loop();
   if (!socketReady) {
-    if (now - disconnectedAt > 60000 && now - lastPortal > 60000) portalLogin();
+    if (now - lastPortal > 20000) portalLogin();
     delay(5); return;
   }
   // Text heartbeat/config polling continues while the camera is idle or disabled.
   if (now - lastHeartbeat >= 2000 && now - lastUpload >= 2000) {
     socket.sendTXT("heartbeat"); lastHeartbeat = now;
   }
+#if PEEKI_SENSORS
+  // RFID still works while paused: the privacy card must be able to wake Peeki.
+  serviceSensors(now);
+#endif
   if (!captureEnabled) {
     if (cameraReady) { esp_camera_deinit(); cameraReady = false; }
     delay(5); return;

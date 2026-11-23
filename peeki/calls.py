@@ -75,7 +75,32 @@ def speech_text(text):
     """Don't read evidence UUIDs and Markdown formatting aloud."""
     text = re.sub(r"\[memory:[^\]]+\]", "", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub("[\U0001f000-\U0001faff\u2600-\u27bf\ufe0f\u200d]", "", text)
     return re.sub(r"[*`#]", "", text).strip()
+
+
+SENTENCE_END = re.compile(r"(?<=[.!?…])\s+")
+
+
+class SentenceStream:
+    """Turn streamed reply text into whole sentences, so speech starts early."""
+
+    def __init__(self, emit):
+        self.emit, self.text, self.pending, self.emitted = emit, "", "", False
+
+    def feed(self, delta):
+        self.text += delta
+        *sentences, self.pending = SENTENCE_END.split(self.pending + delta)
+        for sentence in sentences:
+            if sentence.strip():
+                self.emitted = True
+                self.emit(sentence)
+
+    def flush(self):
+        if self.pending.strip():
+            self.emitted = True
+            self.emit(self.pending)
+        self.pending = ""
 
 
 def wrap_caption(draw, text, font, width, max_lines):
@@ -171,7 +196,8 @@ class PeekiCall:
         self.failure = None
         self.transport = None
         self.tts_client = None
-        self.speech_queue = asyncio.Queue(maxsize=8)
+        # One item per sentence while streaming.
+        self.speech_queue = asyncio.Queue(maxsize=64)
         self.speech_task = None
         self.speech_revision = 0
         self.in_utterance = False
@@ -252,6 +278,23 @@ class PeekiCall:
             # Retries reuse the stored reply and tool request IDs. Never reflash
             # or recreate a watch just because a Relay send was uncertain.
             for attempt in range(3):
+                stream = None
+                if not speech_enqueued and revision == self.speech_revision:
+
+                    def speak_sentence(sentence, revision=revision):
+                        nonlocal speech_enqueued
+                        if revision == self.speech_revision and not self.done.is_set():
+                            speech_enqueued = True
+                            with contextlib.suppress(asyncio.QueueFull):
+                                self.speech_queue.put_nowait((sentence, revision))
+
+                    stream = SentenceStream(speak_sentence)
+
+                def on_delta(delta, stream=stream):
+                    if stream:
+                        stream.feed(delta)
+                        self.caption = stream.text
+
                 try:
                     reply = await self.agent.answer(
                         self.chat_id,
@@ -264,11 +307,15 @@ class PeekiCall:
                             **extra,
                         },
                         grok=self.agent.call_grok,
+                        on_delta=on_delta,
                     )
                     if self.done.is_set():
                         return
                     self.caption = reply
-                    if not speech_enqueued and revision == self.speech_revision:
+                    if stream and stream.emitted:
+                        stream.flush()
+                    elif not speech_enqueued and revision == self.speech_revision:
+                        # A cached reply arrives whole, without streaming.
                         self.speech_queue.put_nowait((reply, revision))
                         speech_enqueued = True
                     await self.agent.relay.chats.messages.send(
@@ -331,7 +378,8 @@ class PeekiCall:
         try:
             await self._speak_audio(text, revision)
         finally:
-            self.speaking = False
+            # Stay "talking" between streamed sentences; an interruption empties the queue.
+            self.speaking = not self.speech_queue.empty()
 
     async def _speak_audio(self, text, revision):
         import numpy as np
@@ -369,7 +417,9 @@ class PeekiCall:
                 )
                 self.speaking = True
                 samples_sent += len(chunk) // 2
-        await self.transport.wait_for_playout()
+        # With another sentence queued, synthesize it while this one still plays.
+        if self.speech_queue.empty():
+            await self.transport.wait_for_playout()
         log.info("Call speech playout finished: %s (%d PCM samples)", self.call_id, samples_sent)
 
     async def speak_replies(self):

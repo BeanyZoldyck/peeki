@@ -34,6 +34,8 @@ class Settings:
     snapshot_hours: float = field(
         default_factory=lambda: float(os.getenv("PEEKI_SNAPSHOT_HOURS", "24"))
     )
+    # The ultrasonic sensor's "someone is close" distance.
+    near_cm: float = field(default_factory=lambda: float(os.getenv("PEEKI_NEAR_CM", "80")))
     # Local HH:MM for the automatic daily recap; empty sends recaps only on request.
     digest_time: str = field(default_factory=lambda: os.getenv("PEEKI_DIGEST_TIME", ""))
     portal_password: str = field(default_factory=lambda: os.getenv("PEEKI_PORTAL_PASSWORD", ""))

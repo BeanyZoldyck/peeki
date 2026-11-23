@@ -415,6 +415,18 @@ def create_app(settings=None):
                         ack = json.loads(text)
                         if isinstance(ack, dict) and ack.get("type") == "flash_ack":
                             runtime.acknowledge_torch(ack)
+                        elif isinstance(ack, dict) and ack.get("type") in (
+                            "hello",
+                            "proximity",
+                            "rfid",
+                        ):
+                            # A sensor problem must not drop the camera's socket.
+                            try:
+                                await runtime.device_event(ack)
+                            except Exception as exc:
+                                logging.getLogger("peeki").warning(
+                                    "Sensor event failed (%s)", type(exc).__name__
+                                )
                     else:
                         await runtime.heartbeat()
                 await send(runtime.device_config())

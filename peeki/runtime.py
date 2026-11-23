@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import logging
+import re
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -42,6 +43,11 @@ class Runtime:
         self.camera_enabled = True
         self.snapshots_enabled = False
         self.last_housekeeping = 0.0
+        self.sensors = {"rfid": False, "sonar": False}
+        self.proximity = None
+        # A close approach analyzes the next fresh frame without waiting for the gate.
+        self.urgent_since = None
+        self.last_tap = None
         self.processing = False
         self.last_error = ""
         self.received_frames = 0
@@ -163,6 +169,9 @@ class Runtime:
             "recording": False,
             "snapshots_enabled": self.snapshots_enabled,
             "snapshot_hours": self.settings.snapshot_hours,
+            "sensors": self.sensors,
+            "proximity": self.sensor_context(max_age=None),
+            "last_tap": self.last_tap,
             "memory_policy": (
                 f"General visual logs · snapshots expire after {self.settings.snapshot_hours:g} h"
                 if self.snapshots_enabled
@@ -177,9 +186,86 @@ class Runtime:
             "min_upload_ms": 250 if time.monotonic() < self.live_until else 1200,
             "refresh_ms": 15000,
             "diff_threshold": self.settings.diff_threshold,
+            "near_cm": self.settings.near_cm,
             "server_time": utcnow().isoformat(),
             "server_unix": time.time(),
         }
+
+    def sensor_context(self, max_age=30):
+        if not self.proximity:
+            return None
+        age = (utcnow() - self.proximity["at"]).total_seconds()
+        if max_age is not None and age > max_age:
+            return None
+        return {
+            "ultrasonic_near": self.proximity["near"],
+            "distance_cm": self.proximity["distance_cm"],
+            "seconds_ago": round(age, 1),
+        }
+
+    async def device_event(self, message):
+        kind = message.get("type")
+        if kind == "hello":
+            self.sensors = {"rfid": bool(message.get("rfid")), "sonar": bool(message.get("sonar"))}
+        elif kind == "proximity":
+            distance = message.get("distance_cm")
+            if not isinstance(distance, (int, float)):
+                return
+            near = bool(message.get("near"))
+            self.sensors["sonar"] = True
+            self.proximity = {"near": near, "distance_cm": round(distance), "at": utcnow()}
+            if near and self.camera_enabled:
+                self.urgent_since = utcnow()
+                self.live_until = max(self.live_until, time.monotonic() + 5)
+            self.revision += 1
+        elif kind == "rfid":
+            uid = str(message.get("uid", "")).upper()
+            if re.fullmatch(r"[0-9A-F]{2,20}", uid):
+                self.sensors["rfid"] = True
+                await self.rfid_tap(uid)
+
+    async def rfid_tap(self, uid):
+        pool = self.db.ready()
+        device = self.settings.device_id
+        action = await pool.fetchval(
+            "SELECT action FROM rfid_tags WHERE uid=$1 AND device_id=$2", uid, device
+        )
+        now, tap_id = utcnow(), uuid4()
+        self.last_tap = {"uid": uid, "action": action or "unknown", "at": now}
+        self.revision += 1
+        if action == "camera":
+            # The privacy card acts at once; the message about it follows.
+            result = await self.execute(
+                "set_camera", {"enabled": not self.camera_enabled}, f"rfid:{tap_id}"
+            )
+            await self.db.enqueue(
+                "tap",
+                f"tap:{tap_id}",
+                {"tap": "camera", "uid": uid, "camera_enabled": result["camera_enabled"]},
+            )
+        elif action == "away":
+            away_since = await pool.fetchval("SELECT away_since FROM devices WHERE id=$1", device)
+            await pool.execute(
+                "UPDATE devices SET away_since=$2 WHERE id=$1", device, None if away_since else now
+            )
+            if away_since is None:
+                await self.db.enqueue("tap", f"tap:{tap_id}", {"tap": "leaving", "uid": uid})
+            else:
+                await self.db.enqueue(
+                    "digest",
+                    f"digest:home:{tap_id}",
+                    {
+                        "start": away_since.isoformat(),
+                        "end": now.isoformat(),
+                        "scheduled": False,
+                        "welcome_home": True,
+                    },
+                )
+        else:
+            # One question per unknown card per ten minutes, however often it is tapped.
+            await self.db.enqueue(
+                "tap", f"tap:unknown:{uid}:{int(time.time() // 600)}", {"tap": "unknown", "uid": uid}
+            )
 
     async def heartbeat(self, metadata=None):
         self.last_heartbeat = utcnow()
@@ -226,22 +312,35 @@ class Runtime:
                 if time.monotonic() - self.last_housekeeping >= 60:
                     await self.housekeeping()
                 frame = self.frame
+                if self.urgent_since and (utcnow() - self.urgent_since).total_seconds() > 10:
+                    self.urgent_since = None
+                urgent = bool(
+                    self.urgent_since
+                    and frame
+                    and frame.received_at >= self.urgent_since
+                    and time.monotonic() - self.last_attempt >= 1
+                )
                 if (
                     self.camera_enabled
                     and frame
                     and self.settings.xai_key
                     and time.monotonic() >= self.torch_suppress_until
                     and (utcnow() - frame.received_at).total_seconds() < 35
-                    and time.monotonic() - self.last_attempt >= self.settings.inference_interval
+                    and (
+                        urgent
+                        or time.monotonic() - self.last_attempt >= self.settings.inference_interval
+                    )
                     and (not self.previous or frame.key != self.previous.key)
                 ):
                     changed = difference(
                         self.previous.thumbnail if self.previous else None, frame.thumbnail
                     )
                     if (
-                        changed >= self.settings.diff_threshold
+                        urgent
+                        or changed >= self.settings.diff_threshold
                         or time.monotonic() - self.last_analysis >= self.settings.refresh_interval
                     ):
+                        self.urgent_since = None
                         await self.analyze(frame)
             except asyncio.CancelledError:
                 raise
@@ -299,7 +398,7 @@ class Runtime:
             watches = [w for w in await self.db.watches() if w["enabled"]] if not question else []
             try:
                 result, usage = await self.grok.observe(
-                    frame, prior, self.previous_description, watches, question
+                    frame, prior, self.previous_description, watches, question, self.sensor_context()
                 )
                 if epoch != self.privacy_epoch or not self.camera_enabled:
                     raise RuntimeError(
@@ -627,6 +726,22 @@ class Runtime:
                 {"start": start.isoformat(), "end": now.isoformat(), "scheduled": False},
             )
             return {"status": "queued" if job else "already_requested"}
+        if name == "set_rfid_tag":
+            uid = args["uid"].upper()
+            if args["action"] == "none":
+                await pool.execute(
+                    "DELETE FROM rfid_tags WHERE uid=$1 AND device_id=$2", uid, self.settings.device_id
+                )
+            else:
+                await pool.execute(
+                    """INSERT INTO rfid_tags(uid,device_id,action) VALUES($1,$2,$3)
+                    ON CONFLICT(uid) DO UPDATE SET action=$3""",
+                    uid,
+                    self.settings.device_id,
+                    args["action"],
+                )
+            self.revision += 1
+            return {"uid": uid, "action": args["action"]}
         if name == "send_photo":
             raise ValueError("Photos can only be sent from the Relay chat")
         raise ValueError(f"Unknown tool: {name}")

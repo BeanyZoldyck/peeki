@@ -117,6 +117,14 @@ TOOLS = [
         "Send the owner a recap of today in Relay: a short summary plus swipeable memory cards.",
         {},
     ),
+    tool(
+        "set_rfid_tag",
+        "Teach Peeki what an RFID card does when tapped on its reader: 'camera' toggles the "
+        "camera on/off (a privacy switch), 'away' marks the owner leaving and, on the next tap, "
+        "home with a recap of what happened meanwhile; 'none' forgets the card.",
+        {"uid": STRING, "action": {"type": "string", "enum": ["camera", "away", "none"]}},
+        ["uid", "action"],
+    ),
 ]
 
 # Only the Relay agent can put pictures into a Relay chat.
@@ -144,6 +152,8 @@ hear the owner and show the ESP32 camera, and you can ring the owner yourself wi
 On calls your replies are spoken with the owner's selected Goofy Cartoon Kid voice and also appear
 as text and video captions. Relay alerts arrive as cards with buttons; a tapped button arrives as
 the owner's message plus its id in task context. Act on that id with the matching tool.
+Your body also has an ultrasonic distance sensor (get_status shows the latest reading) and an
+RFID reader; taps arrive as task context, and set_rfid_tag teaches a card its job.
 Workout analysis is not implemented. 'Save that' pins a text observation. Explain this distinction if needed.
 When reviewing, give local times and cite observation IDs in compact form [memory:<full UUID>]
 when useful, so the portal can link evidence. A missing log is not proof nothing happened.
@@ -157,7 +167,14 @@ The torch is a brief pulse, not a continuously powered light. Do not claim a que
 
 
 async def respond(
-    grok, execute, history, text, timezone="America/Detroit", context=None, tools=TOOLS
+    grok,
+    execute,
+    history,
+    text,
+    timezone="America/Detroit",
+    context=None,
+    tools=TOOLS,
+    on_delta=None,
 ):
     now = datetime.now(ZoneInfo(timezone))
     messages = [{"role": "system", "content": PERSONA + f"\nCurrent local time: {now.isoformat()}"}]
@@ -172,7 +189,9 @@ async def respond(
         )
     messages.append({"role": "user", "content": text})
     for _ in range(8):
-        message, _usage = await grok.complete(messages, tools=tools)
+        # Streamed text (calls) can include a short line spoken before a tool runs.
+        streaming = {"on_delta": on_delta} if on_delta else {}
+        message, _usage = await grok.complete(messages, tools=tools, **streaming)
         messages.append(message)
         calls = message.get("tool_calls") or []
         if not calls:
