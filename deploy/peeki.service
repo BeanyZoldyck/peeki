@@ -1,0 +1,21 @@
+# Server, the one Relay agent, and the peeki.tech tunnel, supervised together.
+# Install: ln -sf "$PWD/deploy/peeki.service" ~/.config/systemd/user/peeki.service
+#          systemctl --user daemon-reload && systemctl --user enable --now peeki
+# Needs `loginctl enable-linger` to keep running without a login session.
+[Unit]
+Description=Peeki server, Relay agent and peeki.tech tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/git/peeki
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/bin/uv run python scripts/run.py --tunnel
+# run.py stops every child when one exits; systemd then restarts the set.
+Restart=always
+RestartSec=5
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

@@ -103,8 +103,9 @@ You can ask about memories, create/pause watches, Identify, save/forget text,
 pause/resume the camera, or request a torch pulse just as in text chat.
 
 Set `ELEVEN_LABS_API_KEY` in `.env` and restart the **one** agent process.
-The running local deployment is supervised by `peeki-agent.service`; use
-`systemctl --user restart peeki-agent` rather than launching a second consumer.
+The running local deployment is supervised by `deploy/peeki.service` (server,
+agent and tunnel together); use `systemctl --user restart peeki` rather than
+launching a second consumer. Logs: `journalctl --user -u peeki -f`.
 A voice-provider failure preserves captions/text instead of substituting another
 voice. A paused or stale
 camera shows a placeholder instead of an old image. Calls do not turn the camera
