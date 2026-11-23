@@ -159,7 +159,8 @@ v4 accepts only Stability and Similarity; Style, Speed and Speaker Boost apply t
 v2 only. In one measured line, first audio arrived after 827 ms on v2 and 302 ms
 on `eleven_v4_turbo`. v4 follows the source recording more literally, so listen
 before switching. `PEEKI_CALL_VAD_SECONDS` (default 0.8) sets how much silence
-ends your turn on a call.
+ends your turn on a call. Call replies stream: each finished sentence goes to
+ElevenLabs while Grok writes the next, and captions fill in as the text arrives.
 
 For frontend development, run `npm run dev` in `frontend/`. Vite proxies `/api`
 and `/media` to port 8000. The production build requires no separate Node server.
@@ -211,6 +212,7 @@ Provision a private device config after local settings are generated:
 uv run scripts/configure.py --firmware --mguest-sketch ~/S/ECE471/Project1/AI_Thinker_MGuest/AI_Thinker_MGuest.ino
 arduino-cli lib install ArduinoJson
 arduino-cli lib install WebSockets
+arduino-cli lib install MFRC522
 arduino-cli compile --fqbn esp32:esp32:esp32cam firmware/PeekiCam
 ```
 
@@ -230,6 +232,30 @@ Do not run the serial viewer while flashing the same port. The new sketch's seri
 diagnostics use **115200 baud**. It has no serial video output: the camera sends
 JPEGs directly to `wss://peeki.tech/api/device/socket`. Check that hostname is
 reachable before moving the device into its powered box.
+
+### Sensors (optional)
+
+The SD slot is unused, so its pins carry two optional sensors. The firmware
+detects each one at boot; an unwired board behaves exactly as before.
+
+| Part | Pin | ESP32-CAM |
+| --- | --- | --- |
+| RC522 RFID (3.3 V only) | SCK / MISO / MOSI / SDA(SS) | 14 / 13 / 12 / 15 |
+| | RST | 3.3 V |
+| HC-SR04 ultrasonic | TRIG | 2 |
+| | ECHO | 3 (U0RXD), through a 1 kΩ / 2 kΩ divider on a 5 V module |
+
+- **Ultrasonic:** when something comes within `PEEKI_NEAR_CM` (default 80 cm,
+  confirmed by two readings), the camera uploads a fresh frame and the server
+  analyzes it right away instead of waiting for the 5 s gate. Vision gets the
+  reading as supporting context, and `get_status` reports it.
+- **RFID:** tapping an unknown card makes Peeki ask in Relay what the card should
+  do, with **Camera on/off** and **Leaving & home** buttons (or just say it). The
+  camera card is a physical privacy switch, and it works while the camera is
+  paused. The away tag marks you out; the next tap sends a welcome-home recap of
+  what happened meanwhile. Portal Settings shows the last distance and card.
+- The MAX3010x heart-rate sensor and extra LEDs are not supported: all free pins
+  are used, and the sensor would share the camera's I²C bus.
 
 ### Device HTTP contract
 

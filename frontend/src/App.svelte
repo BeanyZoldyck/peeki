@@ -10,6 +10,7 @@
     companionImage,
     mascotImage,
     snapshotImage,
+    sensorSummary,
     ApiError,
   } from "./lib";
   import type { Dashboard, Memory, Message, Status, View, Watch } from "./lib";
@@ -1159,7 +1160,7 @@
     <h2 id="settings-title">Peeki’s little setup.</h2>
     <p>One camera. One memory. Your own little space.</p>
     <div class="settings-status">
-      {#each [{ label: "Neon memory", ok: status?.database_connected, detail: "NEON_DATABASE_URL" }, { label: "Grok vision & conversation", ok: status?.vision_configured, detail: "XAI_API_KEY" }, { label: "Relay bot", ok: status?.relay_connected, detail: "uv run agent.py" }, { label: "Wi-Fi camera", ok: status?.connected, detail: "https://peeki.tech/api/device/frames" }] as item}<div
+      {#each [{ label: "Neon memory", ok: status?.database_connected, detail: "NEON_DATABASE_URL" }, { label: "Grok vision & conversation", ok: status?.vision_configured, detail: "XAI_API_KEY" }, { label: "Relay bot", ok: status?.relay_connected, detail: "uv run agent.py" }, { label: "Wi-Fi camera", ok: status?.connected, detail: "https://peeki.tech/api/device/frames" }, { label: "Sensors", ok: !!(status?.sensors?.rfid || status?.sensors?.sonar), detail: sensorSummary(status) }] as item}<div
         >
           <span class="status-dot" class:green={item.ok}></span><strong
             >{item.label}</strong

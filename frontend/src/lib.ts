@@ -24,6 +24,17 @@ export interface Status {
   revision: number;
   snapshots_enabled: boolean;
   snapshot_hours: number;
+  sensors?: { rfid: boolean; sonar: boolean };
+  proximity?: { distance_cm: number; ultrasonic_near: boolean } | null;
+  last_tap?: { uid: string; action: string } | null;
+}
+export function sensorSummary(status?: Status) {
+  const parts = [];
+  if (status?.proximity) parts.push(`${status.proximity.distance_cm} cm`);
+  if (status?.last_tap)
+    parts.push(`card ${status.last_tap.uid} (${status.last_tap.action})`);
+  if (parts.length) return parts.join(" · ");
+  return status?.sensors?.rfid ? "RFID reader ready" : "RC522 + HC-SR04 (optional)";
 }
 export interface Watch {
   id: string;
