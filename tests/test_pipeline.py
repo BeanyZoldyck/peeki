@@ -72,7 +72,7 @@ async def test_watch_transition_rearms_without_duplicate_notifications(runtime, 
             ],
         ), {"total_tokens": 50}
 
-    runtime.grok.observe = observe
+    runtime.llm.observe = observe
     for sequence, (present, event) in enumerate(
         [(False, False), (True, True), (True, True), (False, False), (True, True)], start=1
     ):
@@ -107,7 +107,7 @@ async def test_paused_watch_cancels_pending_and_blocks_inflight_alert(runtime):
             ],
         ), {}
 
-    runtime.grok.observe = observe
+    runtime.llm.observe = observe
     await runtime.ingest(jpeg(), "pause-test", 1)
     task = asyncio.create_task(runtime.analyze(runtime.frame))
     await started.wait()
@@ -135,7 +135,7 @@ async def test_forget_clears_logs_and_content_context(runtime):
     async def observe(*args):
         return VisionResult(description="A red backpack on the chair"), {}
 
-    runtime.grok.observe = observe
+    runtime.llm.observe = observe
     await runtime.ingest(jpeg("red"), "forget", 1)
     result = await runtime.analyze(runtime.frame)
     await runtime.db.turn("portal", "turn1", "assistant", "A red backpack on the chair")
@@ -187,7 +187,7 @@ async def test_chat_tool_use_and_cached_response(runtime):
             }, {}
         return {"role": "assistant", "content": "I’ll keep an eye out for a visitor."}, {}
 
-    runtime.grok.complete = complete
+    runtime.llm.complete = complete
     request = str(uuid4())
     answer = await runtime.chat("portal", request, "Tell me when a visitor appears")
     assert "visitor" in answer

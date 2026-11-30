@@ -56,7 +56,7 @@ async def test_agent_tracks_its_own_camera_or_forget_epoch(tool_name):
         return {"role": "assistant", "content": "Done."}, {}
 
     agent.api = api
-    agent.grok = SimpleNamespace(complete=complete)
+    agent.llm = SimpleNamespace(complete=complete)
     assert await agent.answer("owner", "test-turn", "Resume your camera") == "Done."
     assert stored[-1]["privacy_epoch"] == 8
 
@@ -102,7 +102,7 @@ async def test_relay_adapter_uses_server_tools_and_reuses_reply(settings):
         )
         agent.owner = {"chat_id": "owner-chat"}
         agent.handle = "peeki"
-        agent.grok = SimpleNamespace(complete=complete)
+        agent.llm = SimpleNamespace(complete=complete)
         agent.relay = SimpleNamespace(
             chats=SimpleNamespace(
                 start_typing=typing, stop_typing=typing, messages=SimpleNamespace(send=send)

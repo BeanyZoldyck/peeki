@@ -69,7 +69,7 @@ def test_captions_wrap_by_pixel_width_even_for_wide_and_unbroken_text():
 
 
 def test_call_frame_requires_auth_and_never_returns_paused_or_stale_images():
-    settings = Settings(database_url="", xai_key="", agent_token="call-test")
+    settings = Settings(database_url="", anthropic_key="", agent_token="call-test")
     app = create_app(settings)
     with TestClient(app) as client:
         assert client.get("/internal/camera/call.jpg").status_code == 401
@@ -89,7 +89,7 @@ def test_call_frame_requires_auth_and_never_returns_paused_or_stale_images():
 
 
 async def test_portal_camera_tool_can_save_its_reply_after_epoch_change():
-    runtime = Runtime(Settings(database_url="", xai_key=""))
+    runtime = Runtime(Settings(database_url="", anthropic_key=""))
     stored = []
 
     class Pool:
@@ -132,7 +132,7 @@ async def test_portal_camera_tool_can_save_its_reply_after_epoch_change():
             }, {}
         return {"role": "assistant", "content": "My camera is on."}, {}
 
-    runtime.grok = SimpleNamespace(complete=complete)
+    runtime.llm = SimpleNamespace(complete=complete)
     assert await runtime.chat("portal", "resume-turn", "Resume your camera") == "My camera is on."
     assert runtime.privacy_epoch == 1
     assert stored[-1] == ("assistant", "My camera is on.")
@@ -206,7 +206,7 @@ async def test_call_turn_reuses_shared_brain_and_idempotent_send_after_failure()
     send = AsyncMock(side_effect=[RuntimeError("uncertain send"), {}])
     agent = SimpleNamespace(
         answer=AsyncMock(return_value=reply),
-        call_grok=object(),
+        call_llm=object(),
         relay=SimpleNamespace(chats=SimpleNamespace(messages=SimpleNamespace(send=send))),
     )
     session = PeekiCall(agent, "test", "owner")
@@ -218,7 +218,7 @@ async def test_call_turn_reuses_shared_brain_and_idempotent_send_after_failure()
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
     assert session.caption == reply
-    assert agent.answer.call_args.kwargs["grok"] is agent.call_grok
+    assert agent.answer.call_args.kwargs["llm"] is agent.call_llm
     assert agent.answer.call_args.args[1] == "stable-turn-id"
     assert send.call_args_list[0] == send.call_args_list[1]
     assert session.speech_queue.qsize() == 1
@@ -233,7 +233,7 @@ async def test_failed_turn_does_not_drop_the_call_or_block_next_turn():
 
     agent = SimpleNamespace(
         answer=AsyncMock(side_effect=[RuntimeError("save failed")] * 3 + ["I'm still here."]),
-        call_grok=object(),
+        call_llm=object(),
         relay=SimpleNamespace(chats=SimpleNamespace(messages=SimpleNamespace(send=send))),
     )
     session = PeekiCall(agent, "test", "owner")

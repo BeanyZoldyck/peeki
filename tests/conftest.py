@@ -25,7 +25,7 @@ async def settings():
     test_url = parsed._replace(path="/" + name).geturl()
     yield Settings(
         database_url=test_url,
-        xai_key="",
+        anthropic_key="",
         portal_password="test-owner-password",
         device_token="test-device-token",
         agent_token="test-agent-token",

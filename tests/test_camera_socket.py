@@ -13,7 +13,7 @@ from tests.test_pipeline import jpeg
 
 
 def test_camera_socket_frames_settings_and_authentication():
-    app = create_app(Settings(database_url="", xai_key="", device_token="socket-test-token"))
+    app = create_app(Settings(database_url="", anthropic_key="", device_token="socket-test-token"))
     with TestClient(app) as client:
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect("/api/device/socket"):
@@ -37,7 +37,7 @@ def test_camera_socket_frames_settings_and_authentication():
 
 
 def test_torch_validation_expiry_cooldown_and_deduplication():
-    runtime = Runtime(Settings(database_url="", xai_key=""))
+    runtime = Runtime(Settings(database_url="", anthropic_key=""))
     assert runtime.flash_light("offline")["status"] == "offline"
     import asyncio
 
@@ -66,7 +66,7 @@ def test_torch_validation_expiry_cooldown_and_deduplication():
 
 def test_torch_push_while_camera_idle_and_acknowledgement():
     app = create_app(
-        Settings(database_url="", xai_key="", device_token="device", agent_token="agent")
+        Settings(database_url="", anthropic_key="", device_token="device", agent_token="agent")
     )
     with TestClient(app) as client:
         with client.websocket_connect(
