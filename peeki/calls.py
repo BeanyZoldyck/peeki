@@ -1,4 +1,4 @@
-"""Relay calls: ElevenLabs STT/TTS, shared Grok tools, live camera + captions.
+"""Relay calls: ElevenLabs STT/TTS, shared Claude tools, live camera + captions.
 
 User-approved talking/listening loops accompany the live camera. No recorded audio/video. Only final
 speech transcripts enter the same text conversation as Relay messages.
@@ -306,7 +306,7 @@ class PeekiCall:
                             "instructions": "You are on a voice call. Reply naturally in one or two short sentences, with no Markdown lists. Your words will be spoken in the selected Goofy Cartoon Kid voice, captioned on the ESP32 video, and sent to Relay chat. Use the same tools as text chat; never invent observations or claim actions succeeded before tool results.",
                             **extra,
                         },
-                        grok=self.agent.call_grok,
+                        llm=self.agent.call_llm,
                         on_delta=on_delta,
                     )
                     if self.done.is_set():
@@ -343,7 +343,7 @@ class PeekiCall:
         # Fresh context only: don't repeat facts that a concurrent privacy
         # change may have erased, and don't pretend an executed tool was undone.
         try:
-            message, _ = await self.agent.call_grok.complete(
+            message, _ = await self.agent.call_llm.complete(
                 [
                     {
                         "role": "system",

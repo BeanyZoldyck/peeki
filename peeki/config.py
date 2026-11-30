@@ -12,10 +12,15 @@ load_dotenv(ROOT / ".env.local", override=True)
 @dataclass
 class Settings:
     database_url: str = field(default_factory=lambda: os.getenv("NEON_DATABASE_URL", ""))
-    xai_key: str = field(default_factory=lambda: os.getenv("XAI_API_KEY", ""))
-    model: str = field(default_factory=lambda: os.getenv("XAI_MODEL", "grok-4.7"))
-    vision_model: str = field(default_factory=lambda: os.getenv("XAI_VISION_MODEL", "grok-4.7"))
-    call_model: str = "grok-4.20-0309-non-reasoning"
+    anthropic_key: str = field(default_factory=lambda: os.getenv("ANTHROPIC_API_KEY", ""))
+    model: str = field(default_factory=lambda: os.getenv("PEEKI_MODEL", "claude-sonnet-5-5"))
+    vision_model: str = field(
+        default_factory=lambda: os.getenv("PEEKI_VISION_MODEL", "claude-sonnet-5-5")
+    )
+    # Calls need the fastest replies.
+    call_model: str = field(
+        default_factory=lambda: os.getenv("PEEKI_CALL_MODEL", "claude-haiku-5-5")
+    )
     elevenlabs_key: str = field(default_factory=lambda: os.getenv("ELEVEN_LABS_API_KEY", ""))
     call_voice_id: str = "BRruTxiLM2nszrcCIpz1"
     # The Goofy Cartoon Kid clone is fine-tuned for eleven_v4 and eleven_v4_turbo too.

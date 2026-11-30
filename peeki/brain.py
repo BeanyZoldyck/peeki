@@ -167,7 +167,7 @@ The torch is a brief pulse, not a continuously powered light. Do not claim a que
 
 
 async def respond(
-    grok,
+    llm,
     execute,
     history,
     text,
@@ -191,13 +191,13 @@ async def respond(
     for _ in range(8):
         # Streamed text (calls) can include a short line spoken before a tool runs.
         streaming = {"on_delta": on_delta} if on_delta else {}
-        message, _usage = await grok.complete(messages, tools=tools, **streaming)
+        message, _usage = await llm.complete(messages, tools=tools, **streaming)
         messages.append(message)
         calls = message.get("tool_calls") or []
         if not calls:
             answer = message.get("content")
             if not answer:
-                raise RuntimeError("Grok returned an empty response")
+                raise RuntimeError("The model returned an empty response")
             return answer
         for call in calls:
             name = call["function"]["name"]

@@ -23,7 +23,7 @@ from peeki.brain import RELAY_TOOLS, TOOLS, respond
 from peeki.calls import PeekiCall, synthesize
 from peeki.config import ROOT, Settings
 from peeki.snapshots import signed_url
-from peeki.vision import Grok
+from peeki.vision import Claude
 
 log = logging.getLogger("peeki.agent")
 # Shown in the Relay chat header while a slow tool runs.
@@ -67,8 +67,8 @@ class PeekiAgent:
     def __init__(self):
         self.settings = Settings()
         self.relay = Relay(os.environ["RELAY_AGENT_TOKEN"])
-        self.grok = Grok(self.settings)
-        self.call_grok = Grok(replace(self.settings, model=self.settings.call_model))
+        self.llm = Claude(self.settings)
+        self.call_llm = Claude(replace(self.settings, model=self.settings.call_model))
         self.server = httpx.AsyncClient(
             base_url=os.getenv("PEEKI_SERVER_URL", "http://127.0.0.1:8000"),
             headers={"Authorization": f"Bearer {self.settings.agent_token}"},
@@ -95,7 +95,7 @@ class PeekiAgent:
 
     async def on_event(self, event, context):
         # Callback returns only after a unique event is committed in Neon.
-        # Grok and Relay sends happen in work(), never in the ACK path.
+        # Model and Relay sends happen in work(), never in the ACK path.
         await self.api("POST", "/internal/relay/events", json=event)
         if event.get("event_type", "").startswith("call."):
             await self.handle_call_event(event)
@@ -151,14 +151,14 @@ class PeekiAgent:
         log.error("Relay requested full sync; automatic full-sync recovery is not implemented")
         raise RuntimeError("Relay full sync requires canonical chat recovery")
 
-    async def answer(self, chat_id, request_id, text, context=None, grok=None, on_delta=None):
+    async def answer(self, chat_id, request_id, text, context=None, llm=None, on_delta=None):
         # Calls and text share history; serialize turns to preserve follow-ups.
         if not hasattr(self, "turn_lock"):
             self.turn_lock = asyncio.Lock()
         async with self.turn_lock:
-            return await self._answer(chat_id, request_id, text, context, grok, on_delta)
+            return await self._answer(chat_id, request_id, text, context, llm, on_delta)
 
-    async def _answer(self, chat_id, request_id, text, context=None, grok=None, on_delta=None):
+    async def _answer(self, chat_id, request_id, text, context=None, llm=None, on_delta=None):
         state = await self.api(
             "GET", "/internal/history", params={"chat_id": chat_id, "request_id": request_id}
         )
@@ -192,7 +192,7 @@ class PeekiAgent:
             return result
 
         reply = await respond(
-            grok or self.grok,
+            llm or self.llm,
             execute,
             state["history"],
             text,
@@ -541,7 +541,7 @@ class PeekiAgent:
             self.owner = json.loads(owner_file.read_text())
         elif me.get("owner_people"):
             owner_handle = me["owner_people"][0]["handle"]
-            hello, _ = await self.grok.complete(
+            hello, _ = await self.llm.complete(
                 [
                     {
                         "role": "user",
@@ -587,8 +587,8 @@ class PeekiAgent:
             with contextlib.suppress(asyncio.CancelledError):
                 await worker
             await self.server.aclose()
-            await self.grok.close()
-            await self.call_grok.close()
+            await self.llm.close()
+            await self.call_llm.close()
 
 
 if __name__ == "__main__":

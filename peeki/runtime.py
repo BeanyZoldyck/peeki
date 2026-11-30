@@ -12,7 +12,7 @@ from peeki.brain import respond
 from peeki.db import Database, public, utcnow
 from peeki.snapshots import thumbnail
 from peeki.tool_args import validate
-from peeki.vision import Frame, Grok, decode_jpeg, difference
+from peeki.vision import Claude, Frame, decode_jpeg, difference
 
 # Every job kind whose payload can quote an observation or alert the owner about one.
 ALERT_KINDS = ("notify", "call")
@@ -33,7 +33,7 @@ class Runtime:
     def __init__(self, settings):
         self.settings = settings
         self.db = Database(settings)
-        self.grok = Grok(settings)
+        self.llm = Claude(settings)
         self.frame = None
         self.previous = None
         self.previous_description = ""
@@ -132,7 +132,7 @@ class Runtime:
             self.worker.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.worker
-        await self.grok.close()
+        await self.llm.close()
         await self.db.close()
 
     def status(self):
@@ -160,7 +160,7 @@ class Runtime:
             "state": state,
             "database_connected": self.db.pool is not None,
             "database_error": self.db.error,
-            "vision_configured": bool(self.settings.xai_key),
+            "vision_configured": bool(self.settings.anthropic_key),
             "relay_connected": bool(
                 self.agent_seen and (now - self.agent_seen).total_seconds() < 30
             ),
@@ -323,7 +323,7 @@ class Runtime:
                 if (
                     self.camera_enabled
                     and frame
-                    and self.settings.xai_key
+                    and self.settings.anthropic_key
                     and time.monotonic() >= self.torch_suppress_until
                     and (utcnow() - frame.received_at).total_seconds() < 35
                     and (
@@ -397,7 +397,7 @@ class Runtime:
                 prior = None
             watches = [w for w in await self.db.watches() if w["enabled"]] if not question else []
             try:
-                result, usage = await self.grok.observe(
+                result, usage = await self.llm.observe(
                     frame, prior, self.previous_description, watches, question, self.sensor_context()
                 )
                 if epoch != self.privacy_epoch or not self.camera_enabled:
@@ -775,6 +775,6 @@ class Runtime:
                     epoch = result["privacy_epoch"]
                 return result
 
-            answer = await respond(self.grok, execute, history, text, self.settings.timezone)
+            answer = await respond(self.llm, execute, history, text, self.settings.timezone)
             await self.store_turn(chat_id, request_id, "assistant", answer, epoch)
             return answer

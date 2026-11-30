@@ -52,73 +52,183 @@ def difference(previous: Image.Image | None, current: Image.Image):
 
 def image_part(frame: Frame):
     return {
-        "type": "image_url",
-        "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(frame.jpeg).decode()},
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": "image/jpeg",
+            "data": base64.b64encode(frame.jpeg).decode(),
+        },
     }
 
 
-class Grok:
+API_URL = "https://api.anthropic.com/v1/messages"
+
+
+def translate(messages):
+    """Chat-style history (system/user/assistant/tool) into Anthropic's system + turns.
+
+    The brain keeps OpenAI-shaped messages; only this boundary knows Anthropic's format.
+    """
+    system, turns = [], []
+
+    def add(role, blocks):
+        # Anthropic expects alternating turns; merge same-role neighbours.
+        if turns and turns[-1]["role"] == role:
+            turns[-1]["content"].extend(blocks)
+        else:
+            turns.append({"role": role, "content": list(blocks)})
+
+    for message in messages:
+        role, content = message["role"], message.get("content")
+        if role == "system":
+            system.append(content)
+            continue
+        if role == "tool":
+            add(
+                "user",
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": message["tool_call_id"],
+                        "content": content,
+                    }
+                ],
+            )
+            continue
+        blocks = (
+            [{"type": "text", "text": content}] if isinstance(content, str) else list(content or [])
+        )
+        blocks = [b for b in blocks if b["type"] != "text" or b["text"].strip()]
+        for call in message.get("tool_calls") or []:
+            function = call["function"]
+            blocks.append(
+                {
+                    "type": "tool_use",
+                    "id": call["id"],
+                    "name": function["name"],
+                    "input": json.loads(function["arguments"] or "{}"),
+                }
+            )
+        if blocks:
+            add(role, blocks)
+    if turns and turns[0]["role"] == "assistant":
+        # Trimmed history can start mid-conversation; the first turn must be the user's.
+        turns.insert(
+            0,
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "(Earlier conversation continues.)"}],
+            },
+        )
+    return "\n\n".join(system), turns
+
+
+def translate_tools(tools):
+    return [
+        {
+            "name": t["function"]["name"],
+            "description": t["function"]["description"],
+            "input_schema": t["function"]["parameters"],
+        }
+        for t in tools
+    ]
+
+
+def to_message(blocks):
+    """Anthropic content blocks back into the brain's assistant message."""
+    text = "".join(b["text"] for b in blocks if b["type"] == "text")
+    calls = [
+        {
+            "id": b["id"],
+            "type": "function",
+            "function": {"name": b["name"], "arguments": json.dumps(b["input"])},
+        }
+        for b in blocks
+        if b["type"] == "tool_use"
+    ]
+    message = {"role": "assistant", "content": text or None}
+    if calls:
+        message["tool_calls"] = calls
+    return message
+
+
+def usage_record(usage):
+    tokens = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+    return {**usage, "total_tokens": tokens}
+
+
+def json_object(text):
+    start, end = (text or "").find("{"), (text or "").rfind("}")
+    if start < 0 or end < start:
+        raise ValueError("Vision did not return a JSON object")
+    return text[start : end + 1]
+
+
+class Claude:
     def __init__(self, settings):
         self.settings = settings
         self.client = httpx.AsyncClient(timeout=90)
 
+    def headers(self):
+        return {"x-api-key": self.settings.anthropic_key, "anthropic-version": "2023-06-01"}
+
     async def complete(self, messages, tools=None, vision=False, structured=False, on_delta=None):
-        """One chat completion. With on_delta, text streams to it as it is generated."""
-        if not self.settings.xai_key:
-            raise RuntimeError("XAI_API_KEY is not configured")
+        """One model turn. With on_delta, text streams to it as it is generated."""
+        if not self.settings.anthropic_key:
+            raise RuntimeError("ANTHROPIC_API_KEY is not configured")
+        system, turns = translate(messages)
+        if structured:
+            system += "\n\nRespond with one JSON object and nothing else."
         payload = {
             "model": self.settings.vision_model if vision else self.settings.model,
-            "messages": messages,
-            "temperature": 0.2 if vision else 0.6,
+            "max_tokens": 4096 if vision else 2048,
+            "messages": turns,
         }
+        if system:
+            payload["system"] = system
         if tools:
-            payload.update(tools=tools, tool_choice="auto", parallel_tool_calls=False)
-        if structured:
-            payload["response_format"] = {"type": "json_object"}
+            payload["tools"] = translate_tools(tools)
+            payload["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
         if on_delta:
             return await self.stream(payload, on_delta)
-        response = await self.client.post(
-            "https://api.x.ai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {self.settings.xai_key}"},
-            json=payload,
-        )
+        response = await self.client.post(API_URL, headers=self.headers(), json=payload)
         response.raise_for_status()
         result = response.json()
-        return result["choices"][0]["message"], result.get("usage", {})
+        return to_message(result["content"]), usage_record(result.get("usage", {}))
 
     async def stream(self, payload, on_delta):
-        content, calls, usage = [], {}, {}
+        blocks, usage = {}, {}
         async with self.client.stream(
-            "POST",
-            "https://api.x.ai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {self.settings.xai_key}"},
-            json={**payload, "stream": True},
+            "POST", API_URL, headers=self.headers(), json={**payload, "stream": True}
         ) as response:
             response.raise_for_status()
             async for line in response.aiter_lines():
-                if not line.startswith("data: ") or line == "data: [DONE]":
+                if not line.startswith("data: "):
                     continue
-                chunk = json.loads(line[6:])
-                usage = chunk.get("usage") or usage
-                for choice in chunk.get("choices", []):
-                    delta = choice.get("delta") or {}
-                    if delta.get("content"):
-                        content.append(delta["content"])
-                        on_delta(delta["content"])
-                    # Tool calls may arrive whole or in fragments keyed by index.
-                    for call in delta.get("tool_calls") or []:
-                        slot = calls.setdefault(
-                            call.get("index", len(calls)),
-                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                        )
-                        slot["id"] = call.get("id") or slot["id"]
-                        function = call.get("function") or {}
-                        slot["function"]["name"] += function.get("name") or ""
-                        slot["function"]["arguments"] += function.get("arguments") or ""
-        message = {"role": "assistant", "content": "".join(content) or None}
-        if calls:
-            message["tool_calls"] = [calls[index] for index in sorted(calls)]
-        return message, usage
+                event = json.loads(line[6:])
+                kind = event.get("type")
+                if kind == "message_start":
+                    usage.update(event["message"].get("usage") or {})
+                elif kind == "content_block_start":
+                    block = dict(event["content_block"])
+                    if block["type"] == "tool_use":
+                        block["partial_json"] = ""
+                    blocks[event["index"]] = block
+                elif kind == "content_block_delta":
+                    block, delta = blocks[event["index"]], event["delta"]
+                    if delta["type"] == "text_delta":
+                        block["text"] += delta["text"]
+                        on_delta(delta["text"])
+                    elif delta["type"] == "input_json_delta":
+                        block["partial_json"] += delta["partial_json"]
+                elif kind == "message_delta":
+                    usage.update(event.get("usage") or {})
+                elif kind == "error":
+                    raise RuntimeError(f"Model stream failed ({event['error'].get('type')})")
+        for block in blocks.values():
+            if block["type"] == "tool_use":
+                block["input"] = json.loads(block.pop("partial_json") or "{}")
+        return to_message([blocks[i] for i in sorted(blocks)]), usage_record(usage)
 
     async def observe(
         self, frame, previous, previous_description, watches, question=None, sensors=None
@@ -166,7 +276,7 @@ Return JSON only: {"description":"...", "change_description":"...", "watches":[
             vision=True,
             structured=True,
         )
-        return VisionResult.model_validate_json(message["content"]), usage
+        return VisionResult.model_validate_json(json_object(message["content"])), usage
 
     async def close(self):
         await self.client.aclose()

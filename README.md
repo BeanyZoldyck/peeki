@@ -6,7 +6,7 @@
 
 <p align="center"><strong>See → describe → remember → converse → notify.</strong></p>
 
-A Wi-Fi camera companion with a visual memory. **ESP32 → server → Grok → Neon → Relay.**
+A Wi-Fi camera companion with a visual memory. **ESP32 → server → Claude → Neon → Relay.**
 The Svelte portal and API share **peeki.tech**. [PRD.md](PRD.md) is the current scope.
 
 ## Run locally
@@ -21,7 +21,7 @@ uv run scripts/configure.py
 This generates three independent access credentials in gitignored `.env.local`.
 Open that file locally to see the portal password or replace it with your own.
 Add the pooled Neon connection string as `NEON_DATABASE_URL` there. Keep the
-existing `XAI_API_KEY` and `RELAY_AGENT_TOKEN` in `.env`. See `.env.example`.
+existing `ANTHROPIC_API_KEY` and `RELAY_AGENT_TOKEN` in `.env`. See `.env.example`.
 
 ```sh
 cd frontend
@@ -82,7 +82,7 @@ points to port 8000 and serves both `/` and `/peeki`.
 
 Call `@peeki` in Relay from the paired owner chat. Peeki speaks with the selected
 **Goofy Cartoon Kid** voice (`BRruTxiLM2nszrcCIpz1`).
-ElevenLabs Scribe transcribes your microphone; `grok-4.20-0309-non-reasoning`
+ElevenLabs Scribe transcribes your microphone; Claude Haiku (`PEEKI_CALL_MODEL`)
 uses the same server tools and conversation history as text. Replies appear in
 Relay chat, as captions below the live ESP32 camera track (about 4 FPS), and as
 streamed ElevenLabs speech. The TTS model is `eleven_multilingual_v2`, matching
@@ -161,7 +161,7 @@ v2 only. In one measured line, first audio arrived after 827 ms on v2 and 302 ms
 on `eleven_v4_turbo`. v4 follows the source recording more literally, so listen
 before switching. `PEEKI_CALL_VAD_SECONDS` (default 0.8) sets how much silence
 ends your turn on a call. Call replies stream: each finished sentence goes to
-ElevenLabs while Grok writes the next, and captions fill in as the text arrives.
+ElevenLabs while Claude writes the next, and captions fill in as the text arrives.
 
 For frontend development, run `npm run dev` in `frontend/`. Vite proxies `/api`
 and `/media` to port 8000. The production build requires no separate Node server.
@@ -295,9 +295,9 @@ no permanent JPEGs or clips.
 
 ```mermaid
 flowchart LR
-    see["👁 See<br/>ESP32-CAM captures a frame"] --> describe["✨ Describe<br/>Grok vision writes a visual log"]
+    see["👁 See<br/>ESP32-CAM captures a frame"] --> describe["✨ Describe<br/>Claude vision writes a visual log"]
     describe --> remember["🧠 Remember<br/>Neon stores the text"]
-    remember --> converse["💬 Converse<br/>Grok tool loop recalls it"]
+    remember --> converse["💬 Converse<br/>Claude tool loop recalls it"]
     converse --> notify["🔔 Notify<br/>Relay tells the owner"]
 ```
 
@@ -315,12 +315,12 @@ flowchart TB
         wss["Device socket<br/>/api/device/socket"]
         gate["Change gate<br/>5s min · 60s refresh"]
         frames[("Transient frame cache<br/>never persisted")]
-        vision["Grok vision<br/>describe + match watches"]
+        vision["Claude vision<br/>describe + match watches"]
         tools["Tool loop<br/>brain.py"]
         portalapi["Portal + agent APIs<br/>sessions · jobs"]
     end
 
-    grok["xAI Grok"]
+    grok["Anthropic Claude"]
     neon[("Neon Postgres<br/>observations · watches<br/>conversations · durable jobs")]
     agent["agent.py<br/>single Relay consumer"]
     relay["Relay · owner chat"]
@@ -352,7 +352,7 @@ sequenceDiagram
     autonumber
     participant Cam as ESP32-CAM
     participant Srv as Peeki server
-    participant Grok as Grok
+    participant Grok as Claude
     participant DB as Neon
     participant Agent as agent.py
     participant Relay as Relay
@@ -412,8 +412,8 @@ video plays; these are stills.
 | --- | --- |
 | `peeki/server.py` | Portal/session/device/internal APIs, streams, static assets |
 | `peeki/runtime.py` | Frame gating, visual logs, watch transitions, memory tools |
-| `peeki/brain.py` | Shared Grok persona and tool-use loop |
-| `peeki/vision.py` | JPEG validation, differencing, Grok visual analysis |
+| `peeki/brain.py` | Shared Claude persona and tool-use loop |
+| `peeki/vision.py` | JPEG validation, differencing, Claude client and visual analysis |
 | `peeki/db.py`, `migrations/` | Neon persistence and durable leased jobs |
 | `agent.py` | One Relay consumer; server tools, replies and proactive alerts |
 | `peeki/calls.py` | Relay calls: speech recognition/synthesis, shared tools, camera and captions |
@@ -477,7 +477,7 @@ Frontend: `npm run check` and `npm run build` in `frontend/`. Firmware compilati
 does not prove Wi-Fi/captive-portal access; verify uploads with the physical board.
 
 Browser checks: point a local server at a disposable local Postgres database, set
-`XAI_API_KEY=''` for that test process, and run `npx playwright test` in `frontend/`.
+`ANTHROPIC_API_KEY=''` for that test process, and run `npx playwright test` in `frontend/`.
 The test uses local Chrome, reads the portal password from `.env.local`, and exercises
 login, watch creation/pause, navigation, modal keyboard behavior, and a mobile viewport.
 It does not send Relay messages. Screenshots go to `/tmp/opencode/peeki-*.png`.
