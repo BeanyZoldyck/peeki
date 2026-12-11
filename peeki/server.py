@@ -170,7 +170,8 @@ def create_app(settings=None):
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "same-origin"
         if request.url.path.startswith(("/api", "/internal")):
-            response.headers["Cache-Control"] = "no-store"
+            # Snapshot routes choose their own caching; everything else stays uncached.
+            response.headers.setdefault("Cache-Control", "no-store")
         elif response.headers.get("content-type", "").startswith("text/html"):
             # The SPA shell must not be cached, or a returning visitor keeps the
             # old hashed bundle (and the retired mascot) until the cache expires.
@@ -325,13 +326,22 @@ def create_app(settings=None):
         jpeg = await runtime.snapshot(observation_id)
         if not jpeg:
             raise HTTPException(404, "This picture expired or was never kept")
-        return Response(jpeg, media_type="image/jpeg")
+        # A picture never changes. Relay's in-chat thumbnails need a cacheable image;
+        # with no-store only a tap's full-screen viewer loaded it.
+        return Response(
+            jpeg, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"}
+        )
 
-    @app.get("/api/observations/{observation_id}/snapshot.jpg", dependencies=[Depends(owner)])
+    @app.api_route(
+        "/api/observations/{observation_id}/snapshot.jpg",
+        methods=["GET", "HEAD"],
+        dependencies=[Depends(owner)],
+    )
     async def owner_snapshot(observation_id: UUID):
         return await snapshot_response(observation_id)
 
-    @app.get("/api/snapshots/{observation_id}.jpg")
+    # Image loaders often probe a link with HEAD before fetching it.
+    @app.api_route("/api/snapshots/{observation_id}.jpg", methods=["GET", "HEAD"])
     async def signed_snapshot(observation_id: UUID, expires: int = 0, signature: str = ""):
         # Relay fetches card images without a session, so the link is signed and expiring.
         if not snapshots.valid(settings.agent_token, observation_id, expires, signature):
