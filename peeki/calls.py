@@ -50,7 +50,8 @@ def voice_settings(model):
 def stt_url(silence_seconds=0.8):
     return (
         "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
-        "?model_id=scribe_v2_realtime&audio_format=pcm_16000"
+        # Auto-detect turned mumbles into Chinese and got replies in Korean.
+        "?model_id=scribe_v2_realtime&audio_format=pcm_16000&language_code=en"
         f"&commit_strategy=vad&vad_silence_threshold_secs={silence_seconds:g}"
         "&include_timestamps=false"
     )

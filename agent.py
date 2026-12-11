@@ -245,6 +245,19 @@ class PeekiAgent:
             log.warning("Relay refused a card (code %s); sending text", exc.code)
             return await self.send(chat_id, [{"type": "text", "value": text}], f"{key}-text")
 
+    async def upload(self, allocation, data):
+        # The SDK uploads with urllib, whose default User-Agent the upload host
+        # refuses with 403; the same presigned PUT succeeds through httpx.
+        async with httpx.AsyncClient(timeout=60) as client:
+            response = await client.put(
+                allocation["upload_url"], content=data, headers=allocation["required_headers"]
+            )
+        if not response.is_success:
+            raise RelayAPIError(
+                f"Relay attachment upload failed with HTTP {response.status_code}.",
+                status=response.status_code,
+            )
+
     async def send_photo(self, chat_id, request_id):
         for _ in range(12):
             # The request also switches the camera to fast live uploads.
@@ -257,11 +270,11 @@ class PeekiAgent:
         else:
             return {"error": "No fresh camera frame; the camera may be paused or offline"}
         jpeg = response.content
-        upload = await self.relay.attachments.create(
-            filename="peeki.jpg", content_type="image/jpeg", size_bytes=len(jpeg)
-        )
-        await self.relay.attachments.upload(upload, jpeg)
         try:
+            upload = await self.relay.attachments.create(
+                filename="peeki.jpg", content_type="image/jpeg", size_bytes=len(jpeg)
+            )
+            await self.upload(upload, jpeg)
             await self.send(
                 chat_id,
                 [{"type": "media", "attachment_id": upload["attachment_id"]}],
@@ -270,7 +283,10 @@ class PeekiAgent:
         except RelayAPIError as exc:
             # A retried turn re-uploads; the first photo under this key already arrived.
             if exc.status != 409:
-                raise
+                # Report to the model instead of failing the turn, which would retry
+                # the whole job and take another photo each time.
+                log.warning("Photo send failed (HTTP %s)", exc.status)
+                return {"error": "The photo couldn't be sent to Relay; nothing was delivered"}
         return {"sent": True, "observed_at": response.headers.get("x-observed-at")}
 
     async def send_voice_memo(self, chat_id, text):
@@ -285,7 +301,7 @@ class PeekiAgent:
                 size_bytes=len(audio),
                 duration_ms=len(audio) * 8 // 128,  # mp3_44100_128 is 128 kbit/s.
             )
-            await self.relay.attachments.upload(upload, audio)
+            await self.upload(upload, audio)
             await self.relay.chats.send_voicememo(chat_id, attachment_id=upload["attachment_id"])
         except Exception as exc:
             # The card already carries the alert; the memo is a bonus.
