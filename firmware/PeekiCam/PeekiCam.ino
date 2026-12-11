@@ -7,6 +7,12 @@
  *   HC-SR04 ultrasonic: TRIG 2, ECHO 3 (U0RXD; serial logging still works).
  *     A 5 V HC-SR04 needs a divider on ECHO, e.g. 1 kΩ in series and 2 kΩ to GND.
  * Each sensor is detected at runtime, so an unwired board behaves as before.
+ *
+ * Links: on the owner's laptop hotspot (gateway PEEKI_LOCAL_HOST) the board talks to
+ * the server directly over the LAN with a pinned TLS certificate, so frames never
+ * hairpin through the laptop's uplink and Cloudflare. Anywhere else, or if the
+ * local server does not answer, it uses peeki.tech. A silent link is dropped after
+ * 12 s, a stalled loop reboots after 60 s, and 3 min without a server reboots.
  */
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -17,6 +23,7 @@
 #include <ArduinoJson.h>
 #include <esp_camera.h>
 #include <esp_timer.h>
+#include <esp_task_wdt.h>
 #include <img_converters.h>
 #include <time.h>
 #include <sys/time.h>
@@ -53,7 +60,12 @@ static uint32_t sequence = 0, lastUpload = 0, lastCapture = 0, lastHeartbeat = 0
 static uint32_t lastReconnect = 0, lastPortal = 0, disconnectedAt = 0;
 static char bootId[20];
 static String authHeaders, serverHost;
-static WebSocketsClient socket;
+// One client per link: re-pointing a single client leaks its failed TLS session.
+static WebSocketsClient cloudSocket, localSocket;
+static WebSocketsClient *socket = &cloudSocket;
+static bool onLocal = false;
+static uint32_t linkSince = 0, lastServerMessage = 0, lostSince = 0;
+static bool vflip = false, hmirror = false;
 static uint32_t torchOffAt = 0, lastTorch = 0;
 static bool torchOn = false, haveFlashed = false;
 static String lastFlashId;
@@ -94,7 +106,16 @@ bool initCamera() {
   c.grab_mode = CAMERA_GRAB_LATEST;
   bool ready = esp_camera_init(&c) == ESP_OK;
   Serial.printf("[Camera] %s\n", ready ? "VGA JPEG ready" : "initialization failed");
+  if (ready) applyOrientation();
   return ready;
+}
+
+// Orientation comes from the server, so a re-mounted camera needs no reflash.
+void applyOrientation() {
+  sensor_t *s = esp_camera_sensor_get();
+  if (!s) return;
+  s->set_vflip(s, vflip); s->set_hmirror(s, hmirror);
+  haveBaseline = false; forceRefresh = true;
 }
 
 void applyConfig(uint8_t *payload, size_t length) {
@@ -121,7 +142,7 @@ void applyConfig(uint8_t *payload, size_t length) {
     lastFlashId = id;
     Serial.printf("[Torch] command %s, clock %lld, expires %.0f\n", status, (long long)time(nullptr), expires);
     JsonDocument ack; ack["type"] = "flash_ack"; ack["command_id"] = id; ack["status"] = status;
-    String body; serializeJson(ack, body); socket.sendTXT(body);
+    String body; serializeJson(ack, body); socket->sendTXT(body);
     return;
   }
   // Captive Wi-Fi can block NTP. Trusted WSS settings provide a clock fallback.
@@ -137,6 +158,11 @@ void applyConfig(uint8_t *payload, size_t length) {
   minUploadMs = constrain(doc["min_upload_ms"] | 1200, 250, 30000);
   refreshMs = constrain(doc["refresh_ms"] | 15000, 5000, 120000);
   diffThreshold = constrain(doc["diff_threshold"] | .035f, .005f, .5f);
+  bool nextVflip = doc["vflip"] | vflip, nextMirror = doc["hmirror"] | hmirror;
+  if (nextVflip != vflip || nextMirror != hmirror) {
+    vflip = nextVflip; hmirror = nextMirror;
+    if (cameraReady) applyOrientation();
+  }
 #if PEEKI_SENSORS
   nearCm = constrain(doc["near_cm"] | 80.0f, 10.0f, 300.0f);
 #endif
@@ -145,11 +171,12 @@ void applyConfig(uint8_t *payload, size_t length) {
 
 #if PEEKI_SENSORS
 void sendEvent(JsonDocument &doc) {
-  String body; serializeJson(doc, body); socket.sendTXT(body);
+  String body; serializeJson(doc, body); socket->sendTXT(body);
 }
 
 void sendHello() {
   JsonDocument doc; doc["type"] = "hello"; doc["rfid"] = rfidReady; doc["sonar"] = sonarSeen;
+  doc["link"] = onLocal ? "local" : "cloud";
   sendEvent(doc);
 }
 
@@ -215,15 +242,34 @@ void serviceSensors(uint32_t now) {
 void socketEvent(WStype_t type, uint8_t *payload, size_t length) {
   if (type == WStype_CONNECTED) {
     socketReady = true; forceRefresh = true; haveBaseline = false;
-    Serial.println("[WSS] camera connected");
+    lastServerMessage = millis();
+    Serial.printf("[WSS] camera connected via %s\n", onLocal ? "local hotspot server" : "peeki.tech");
 #if PEEKI_SENSORS
     sendHello();
 #endif
   } else if (type == WStype_DISCONNECTED) {
-    if (socketReady) disconnectedAt = millis();
+    if (socketReady) { disconnectedAt = lostSince = millis(); Serial.println("[WSS] reconnecting"); }
     socketReady = false;
-    Serial.println("[WSS] reconnecting");
-  } else if (type == WStype_TEXT) applyConfig(payload, length);
+  } else if (type == WStype_TEXT) {
+    lastServerMessage = millis();
+    applyConfig(payload, length);
+  }
+}
+
+bool localEligible() {
+#ifdef PEEKI_LOCAL_HOST
+  return WiFi.gatewayIP().toString() == PEEKI_LOCAL_HOST;
+#else
+  return false;
+#endif
+}
+
+void useLink(bool local) {
+  socket->disconnect();
+  socketReady = false;
+  onLocal = local; socket = local ? &localSocket : &cloudSocket;
+  linkSince = millis();
+  Serial.printf("[WSS] trying %s\n", local ? "local hotspot server" : "peeki.tech");
 }
 
 bool makeThumbnail(camera_fb_t *fb) {
@@ -245,9 +291,9 @@ float changedFraction() {
 }
 
 void portalLogin() {
-  Serial.printf("[Portal] body %u bytes\n", (unsigned)strlen(PEEKI_PORTAL_BODY));
-  if (!strlen(PEEKI_PORTAL_BODY)) return;
+  // Record the attempt first: returning early used to retry (and log) every loop pass.
   lastPortal = millis();
+  if (!strlen(PEEKI_PORTAL_BODY)) return;
   WiFiClientSecure portal;
   // Only the supplied captive-portal bootstrap; Peeki uploads always validate TLS.
   portal.setInsecure();
@@ -286,18 +332,25 @@ void connectWifi() {
   }
   esp_wifi_connect();
   uint32_t start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) delay(100);
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) { esp_task_wdt_reset(); delay(100); }
   if (WiFi.status() != WL_CONNECTED) {
     Serial.printf("[WiFi] connect failed status %d reason %d\n", (int)WiFi.status(), lastDiscReason);
     return;
   }
-  Serial.printf("[WiFi] connected %s rssi %d ch %d\n", WiFi.localIP().toString().c_str(),
-                WiFi.RSSI(), WiFi.channel());
+  Serial.printf("[WiFi] connected %s via %s rssi %d ch %d\n", WiFi.localIP().toString().c_str(),
+                WiFi.gatewayIP().toString().c_str(), WiFi.RSSI(), WiFi.channel());
   configTime(0, 0, "pool.ntp.org", "time.google.com");
+  lostSince = millis();  // The 3 min reboot clock counts only time with Wi-Fi up.
+  useLink(localEligible());
 }
 
 void setup() {
   Serial.begin(115200); delay(500);
+  // Any blocking call (TLS can wait 120 s) longer than a minute reboots the board.
+  esp_task_wdt_config_t wdt = {};
+  wdt.timeout_ms = 60000; wdt.idle_core_mask = 0; wdt.trigger_panic = true;
+  if (esp_task_wdt_reconfigure(&wdt) != ESP_OK) esp_task_wdt_init(&wdt);
+  esp_task_wdt_add(nullptr);
   esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifiEvent, nullptr);
   esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, &wifiEvent, nullptr);
   pinMode(4, OUTPUT); digitalWrite(4, LOW);
@@ -315,26 +368,47 @@ void setup() {
   serverHost = String(PEEKI_SERVER_URL).substring(8);
   int slash = serverHost.indexOf('/'); if (slash >= 0) serverHost = serverHost.substring(0, slash);
   authHeaders = String("Authorization: Bearer ") + PEEKI_DEVICE_TOKEN + "\r\nX-Boot-Id: " + bootId;
-  socket.beginSslWithCA(serverHost.c_str(), 443, "/api/device/socket", PEEKI_CA_CERT, "");
-  socket.setExtraHeaders(authHeaders.c_str()); socket.onEvent(socketEvent);
-  socket.setReconnectInterval(3000); socket.enableHeartbeat(15000, 5000, 2);
+  cloudSocket.beginSslWithCA(serverHost.c_str(), 443, "/api/device/socket", PEEKI_CA_CERT, "");
+#ifdef PEEKI_LOCAL_HOST
+  localSocket.beginSslWithCA(PEEKI_LOCAL_HOST, PEEKI_LOCAL_PORT, "/api/device/socket", PEEKI_LOCAL_CA, "");
+#endif
+  for (WebSocketsClient *client : {&cloudSocket, &localSocket}) {
+    client->setExtraHeaders(authHeaders.c_str()); client->onEvent(socketEvent);
+    client->setReconnectInterval(3000); client->enableHeartbeat(15000, 5000, 2);
+  }
+  lostSince = millis();
 }
 
 void loop() {
+  esp_task_wdt_reset();
   serviceTorch();
   uint32_t now = millis();
   if (WiFi.status() != WL_CONNECTED) {
     if (now - lastReconnect > 15000) connectWifi();
     delay(5); return;
   }
-  socket.loop();
+  socket->loop();
+  // Callbacks inside loop() stamp millis(); an older `now` would underflow below.
+  now = millis();
   if (!socketReady) {
     if (now - lastPortal > 20000) portalLogin();
+    // Alternate links while the current one fails; peeki.tech is the only link off the hotspot.
+    if (now - linkSince > 15000) useLink(!onLocal && localEligible());
+    if (now - lostSince > 180000) {
+      Serial.println("[WSS] no server for 3 min; rebooting");
+      delay(100); ESP.restart();
+    }
+    delay(5); return;
+  }
+  // The server answers every heartbeat and frame; silence means a half-open link.
+  if (now - lastServerMessage > 12000) {
+    Serial.println("[WSS] server silent for 12 s; reconnecting");
+    socket->disconnect();
     delay(5); return;
   }
   // Text heartbeat/config polling continues while the camera is idle or disabled.
   if (now - lastHeartbeat >= 2000 && now - lastUpload >= 2000) {
-    socket.sendTXT("heartbeat"); lastHeartbeat = now;
+    socket->sendTXT("heartbeat"); lastHeartbeat = now;
   }
 #if PEEKI_SENSORS
   // RFID still works while paused: the privacy card must be able to wake Peeki.
@@ -355,7 +429,7 @@ void loop() {
     if (fb->len + 12 <= PACKET_SIZE) {
       uint32_t prefix[3] = {uint32_t(fb->len), ++sequence, uint32_t(time(nullptr))};
       memcpy(packet, prefix, 12); memcpy(packet + 12, fb->buf, fb->len);
-      if (socket.sendBIN(packet, fb->len + 12)) {
+      if (socket->sendBIN(packet, fb->len + 12)) {
         lastUpload = millis(); forceRefresh = false;
         if (thumbOk) { memcpy(baseline, thumbnail, sizeof(baseline)); haveBaseline = true; }
         else haveBaseline = false;

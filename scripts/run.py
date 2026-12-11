@@ -34,9 +34,10 @@ def build_commands(args: argparse.Namespace) -> dict[str, list[str]]:
 
     if not args.agent_only:
         base = (
-            [uv, "run", "uvicorn", "peeki.server:app"]
+            # peeki.serve adds the hotspot camera listener when its certificate exists.
+            [uv, "run", "python", "-m", "peeki.serve"]
             if uv
-            else [sys.executable, "-m", "uvicorn", "peeki.server:app"]
+            else [sys.executable, "-m", "peeki.serve"]
         )
         commands["server"] = [*base, "--host", "127.0.0.1", "--port", str(args.port)]
 

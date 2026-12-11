@@ -44,6 +44,7 @@ class Runtime:
         self.snapshots_enabled = False
         self.last_housekeeping = 0.0
         self.sensors = {"rfid": False, "sonar": False}
+        self.device_link = None
         self.proximity = None
         # A close approach analyzes the next fresh frame without waiting for the gate.
         self.urgent_since = None
@@ -170,6 +171,7 @@ class Runtime:
             "snapshots_enabled": self.snapshots_enabled,
             "snapshot_hours": self.settings.snapshot_hours,
             "sensors": self.sensors,
+            "device_link": self.device_link if connected else None,
             "proximity": self.sensor_context(max_age=None),
             "last_tap": self.last_tap,
             "memory_policy": (
@@ -187,6 +189,8 @@ class Runtime:
             "refresh_ms": 15000,
             "diff_threshold": self.settings.diff_threshold,
             "near_cm": self.settings.near_cm,
+            "vflip": self.settings.camera_vflip,
+            "hmirror": self.settings.camera_hmirror,
             "server_time": utcnow().isoformat(),
             "server_unix": time.time(),
         }
@@ -207,6 +211,8 @@ class Runtime:
         kind = message.get("type")
         if kind == "hello":
             self.sensors = {"rfid": bool(message.get("rfid")), "sonar": bool(message.get("sonar"))}
+            if message.get("link") in ("local", "cloud"):
+                self.device_link = message["link"]
         elif kind == "proximity":
             distance = message.get("distance_cm")
             if not isinstance(distance, (int, float)):

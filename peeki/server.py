@@ -148,6 +148,12 @@ def create_app(settings=None):
 
     @app.middleware("http")
     async def headers(request, call_next):
+        # The hotspot listener exists for the camera only; the portal stays behind peeki.tech.
+        server = request.scope.get("server")
+        if server and server[1] == settings.local_port and not (
+            request.url.path.startswith("/api/device/") or request.url.path == "/healthz"
+        ):
+            return JSONResponse({"detail": "Not found"}, status_code=404)
         # The public portal uses Secure cookies. Local HTTP remains available
         # for development and the camera; public HTTP must not serve the app.
         if request.url.hostname == "peeki.tech" and (

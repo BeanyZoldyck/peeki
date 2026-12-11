@@ -12,6 +12,7 @@ frontend/dist/
 frontend/test-results/
 frontend/playwright-report/
 firmware/PeekiCam/config.h
+firmware/PeekiCam/config.*.h
 firmware/PeekiCam/peeki-ca.pem
 .data/
 Peeki Portal — A little eye on things.zip

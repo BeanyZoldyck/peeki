@@ -258,6 +258,31 @@ detects each one at boot; an unwired board behaves exactly as before.
 - The MAX3010x heart-rate sensor and extra LEDs are not supported: all free pins
   are used, and the sensor would share the camera's I²C bus.
 
+### Hotspot link (camera on this laptop's hotspot)
+
+When the camera joins the laptop's own hotspot, it connects straight to the server
+over the LAN instead of hairpinning through the laptop's uplink, Cloudflare and the
+tunnel. On a slow uplink that round trip stalled frames and dropped the socket.
+
+```sh
+uv run python scripts/local_tls.py   # one time: private cert for 10.42.0.1, pinned in config.h
+```
+
+Rebuild and flash, then restart the service. `peeki.serve` adds a TLS listener on
+`PEEKI_LOCAL_PORT` (8443) serving only `/api/device/*` and `/healthz`; the portal
+stays behind peeki.tech. The firmware uses the hotspot link when its gateway is
+`10.42.0.1`, falls back to peeki.tech after 15 s of failures (and anywhere else),
+drops a link the server stops answering after 12 s, reboots if its loop stalls for
+60 s or the server is unreachable for 3 min with Wi-Fi up. `get_status` reports
+`device_link` as `local` or `cloud`.
+
+The hotspot must actually be up: NetworkManager's `Hotspot` profile shares the
+laptop's only Wi-Fi card, so activating any client Wi-Fi profile on `wlp1s0`
+(including the client profile also named `aetherforge`) tears the hotspot down.
+
+Camera orientation is a server setting sent live: `PEEKI_CAMERA_VFLIP` (default 1)
+and `PEEKI_CAMERA_HMIRROR` (default 0). Set both to 1 for a 180° rotation.
+
 ### Device HTTP contract
 
 - `POST /api/device/frames`: JPEG body, `Authorization: Bearer <device token>`,

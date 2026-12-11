@@ -39,6 +39,16 @@ class Settings:
     snapshot_hours: float = field(
         default_factory=lambda: float(os.getenv("PEEKI_SNAPSHOT_HOURS", "24"))
     )
+    # Sent to the camera live, so a re-mounted board needs no reflash.
+    camera_vflip: bool = field(
+        default_factory=lambda: os.getenv("PEEKI_CAMERA_VFLIP", "1") not in ("", "0", "false")
+    )
+    camera_hmirror: bool = field(
+        default_factory=lambda: os.getenv("PEEKI_CAMERA_HMIRROR", "0") not in ("", "0", "false")
+    )
+    # Device-only TLS listener for cameras on the laptop's own hotspot (scripts/local_tls.py).
+    local_port: int = field(default_factory=lambda: int(os.getenv("PEEKI_LOCAL_PORT", "8443")))
+    local_tls_dir: Path = field(default_factory=lambda: ROOT / ".data" / "local-tls")
     # The ultrasonic sensor's "someone is close" distance.
     near_cm: float = field(default_factory=lambda: float(os.getenv("PEEKI_NEAR_CM", "80")))
     # Local HH:MM for the automatic daily recap; empty sends recaps only on request.
