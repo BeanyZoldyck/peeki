@@ -37,6 +37,7 @@ VOICE_SETTINGS = {
     "speed": 1.0,
 }
 TTS_URL = "https://api.elevenlabs.io/v1/text-to-speech"
+SILENCE = bytes(16000 // 4 * 2)  # 250 ms of 16 kHz PCM16
 
 
 def voice_settings(model):
@@ -232,7 +233,12 @@ class PeekiCall:
 
     async def send_audio(self, socket):
         while True:
-            chunk = await self.audio.get()
+            try:
+                chunk = await asyncio.wait_for(self.audio.get(), timeout=1)
+            except TimeoutError:
+                # Scribe closes a session after ~15 s without audio, e.g. while an
+                # outbound call is still ringing. A quarter second of silence keeps it open.
+                chunk = SILENCE
             await socket.send(
                 json.dumps(
                     {
