@@ -64,7 +64,7 @@ static String authHeaders, serverHost;
 static WebSocketsClient cloudSocket, localSocket;
 static WebSocketsClient *socket = &cloudSocket;
 static bool onLocal = false;
-static uint32_t linkSince = 0, lastServerMessage = 0, lostSince = 0;
+static uint32_t linkSince = 0, lastServerMessage = 0, lostSince = 0, lastLocalProbe = 0;
 static bool vflip = false, hmirror = false;
 static uint32_t torchOffAt = 0, lastTorch = 0;
 static bool torchOn = false, haveFlashed = false;
@@ -268,7 +268,7 @@ void useLink(bool local) {
   socket->disconnect();
   socketReady = false;
   onLocal = local; socket = local ? &localSocket : &cloudSocket;
-  linkSince = millis();
+  linkSince = lastLocalProbe = millis();
   Serial.printf("[WSS] trying %s\n", local ? "local hotspot server" : "peeki.tech");
 }
 
@@ -406,6 +406,19 @@ void loop() {
     socket->disconnect();
     delay(5); return;
   }
+#ifdef PEEKI_LOCAL_HOST
+  // A fallback to peeki.tech is temporary: every 2 min, check whether the hotspot server is back.
+  if (!onLocal && localEligible() && now - lastLocalProbe > 120000) {
+    lastLocalProbe = now;
+    WiFiClient probe;
+    if (probe.connect(PEEKI_LOCAL_HOST, PEEKI_LOCAL_PORT, 1000)) {
+      probe.stop();
+      Serial.println("[WSS] hotspot server is back");
+      useLink(true);
+      delay(5); return;
+    }
+  }
+#endif
   // Text heartbeat/config polling continues while the camera is idle or disabled.
   if (now - lastHeartbeat >= 2000 && now - lastUpload >= 2000) {
     socket->sendTXT("heartbeat"); lastHeartbeat = now;

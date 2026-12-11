@@ -36,6 +36,31 @@ def test_camera_socket_frames_settings_and_authentication():
                 socket.receive_json()
 
 
+def test_camera_stays_connected_when_the_database_is_unreachable():
+    import socket as sockets
+
+    app = create_app(Settings(database_url="", anthropic_key="", device_token="socket-test-token"))
+
+    class Unreachable:
+        async def execute(self, *args):
+            raise sockets.gaierror(-3, "Temporary failure in name resolution")
+
+    with TestClient(app) as client:
+        app.state.runtime.db.pool = Unreachable()
+        headers = {"Authorization": "Bearer socket-test-token", "X-Boot-Id": "offline-db"}
+        with client.websocket_connect("/api/device/socket", headers=headers) as socket:
+            socket.receive_json()
+            image = jpeg()
+            for sequence in range(1, 4):
+                app.state.runtime.last_telemetry = 0  # Force the telemetry write each time.
+                socket.send_bytes(struct.pack("<III", len(image), sequence, 0) + image)
+                assert socket.receive_json()["camera_enabled"]
+            socket.send_text("heartbeat")
+            assert socket.receive_json()["camera_enabled"]
+        assert app.state.runtime.received_frames == 3
+        app.state.runtime.db.pool = None
+
+
 def test_torch_validation_expiry_cooldown_and_deduplication():
     runtime = Runtime(Settings(database_url="", anthropic_key=""))
     assert runtime.flash_light("offline")["status"] == "offline"

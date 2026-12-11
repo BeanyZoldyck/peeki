@@ -276,13 +276,17 @@ class Runtime:
     async def heartbeat(self, metadata=None):
         self.last_heartbeat = utcnow()
         if self.db.pool and time.monotonic() - self.last_telemetry > 10:
-            await self.db.pool.execute(
-                "UPDATE devices SET last_seen_at=$2, metadata=$3 WHERE id=$1",
-                self.settings.device_id,
-                self.last_heartbeat,
-                metadata or {},
-            )
             self.last_telemetry = time.monotonic()
+            try:
+                await self.db.pool.execute(
+                    "UPDATE devices SET last_seen_at=$2, metadata=$3 WHERE id=$1",
+                    self.settings.device_id,
+                    self.last_heartbeat,
+                    metadata or {},
+                )
+            except Exception as exc:
+                # Telemetry is optional: a Neon or uplink outage must not drop the camera.
+                log.warning("Device telemetry not saved (%s)", type(exc).__name__)
         return self.device_config()
 
     async def ingest(self, jpeg, boot_id, sequence, captured_at=None):

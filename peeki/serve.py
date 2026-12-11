@@ -28,7 +28,11 @@ class Server(uvicorn.Server):
 
 async def main(host, port):
     settings = Settings()
-    main_server = Server(uvicorn.Config("peeki.server:app", host=host, port=port))
+    # Live streams and the camera socket never close on their own; without a limit a
+    # restart waits for systemd's 90 s kill, leaving the camera nowhere to reconnect.
+    main_server = Server(
+        uvicorn.Config("peeki.server:app", host=host, port=port, timeout_graceful_shutdown=5)
+    )
     servers = [main_server]
     loop = asyncio.get_running_loop()
     with contextlib.suppress(NotImplementedError):  # Windows has no loop signal handlers.
@@ -48,6 +52,7 @@ async def main(host, port):
                 ssl_certfile=cert,
                 ssl_keyfile=key,
                 lifespan="off",
+                timeout_graceful_shutdown=5,
                 access_log=False,
                 log_config=None,
             )
