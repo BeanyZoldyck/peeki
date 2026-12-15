@@ -467,8 +467,17 @@ class Runtime:
                             )
                             if not watch or not watch["enabled"]:
                                 continue
-                            active = watch["active"] if prior else False
-                            if match.event_detected and not active:
+                            # A match from the last five minutes survives a restart without a
+                            # repeat alert; an older one re-arms the watch.
+                            active = (
+                                watch["active"]
+                                and watch["last_matched_at"] is not None
+                                and (frame.observed_at - watch["last_matched_at"]).total_seconds()
+                                < 300
+                            )
+                            # A condition already true when the watch is made has no visible
+                            # start, so its first sighting alerts too.
+                            if (match.event_detected or match.condition_present) and not active:
                                 alert = {
                                     "observation_id": str(observation_id),
                                     "watch_id": str(watch["id"]),
