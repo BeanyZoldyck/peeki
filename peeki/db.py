@@ -18,6 +18,15 @@ def public(row):
     return dict(row) if row else None
 
 
+class Pool(asyncpg.Pool):
+    # asyncpg waits forever for a timed-out query's server cancel when Neon is
+    # unreachable, which froze the vision loop. A bounded release drops the connection.
+    release_timeout = 30.0
+
+    async def release(self, connection, *, timeout=None):
+        return await super().release(connection, timeout=timeout or self.release_timeout)
+
+
 class Database:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -33,10 +42,18 @@ class Database:
                 "jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog"
             )
 
-        self.pool = await asyncpg.create_pool(
+        self.pool = await Pool(
             self.settings.database_url,
             min_size=1,
             max_size=5,
+            max_queries=50000,
+            max_inactive_connection_lifetime=300.0,
+            connect=None,
+            setup=None,
+            reset=None,
+            loop=None,
+            connection_class=asyncpg.Connection,
+            record_class=asyncpg.Record,
             command_timeout=20,
             statement_cache_size=0,
             init=init,
